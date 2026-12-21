@@ -48,6 +48,25 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Where the keys go: whether the bound target is frontmost and, when it
+    /// is, the element with keyboard focus as a node like `tree` reads them
+    /// (no children; rect in pixels of the frame that shows `region` at
+    /// `frame`; never a value). None when the backend cannot tell: the
+    /// client then reports nothing and the brain asks before keys that
+    /// press focus.
+    fn focus(&mut self, _target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Option<FocusRead> {
+        None
+    }
+}
+
+/// One read of where the keys go (`Accessibility::focus`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FocusRead {
+    /// The bound target owns the foreground window.
+    pub frontmost: bool,
+    /// The focused element of the target; None when it has none or it could
+    /// not be read.
+    pub element: Option<AxNode>,
 }
 
 pub trait Input {
@@ -66,6 +85,10 @@ pub trait Input {
     /// "user holds a modifier" check, and lets go of them in `release_all`.
     fn held(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// The pointer in global points; None when the backend cannot tell.
+    fn pointer(&self) -> Option<(f64, f64)> {
+        None
     }
     /// Let go of everything the agent holds; returns what was released. The
     /// session calls it on Esc twice, user takeover, a failed post, `release

@@ -13,20 +13,21 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, FocusRead};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
     UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
     UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
     UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::BSTR;
 
 use super::probe;
@@ -71,6 +72,8 @@ pub struct WinAx {
     background: bool,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
+    /// The same properties for one element alone: the focused one.
+    focus_cache: IUIAutomationCacheRequest,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
@@ -91,6 +94,14 @@ impl WinAx {
                 let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
             }
             cache.SetTreeScope(TreeScope_Subtree).map_err(err("tree scope"))?;
+            let focus_cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
+            for id in property::CACHED {
+                focus_cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
+            }
+            for id in property::DIALOG {
+                let _ = focus_cache.AddProperty(UIA_PROPERTY_ID(id));
+            }
+            focus_cache.SetTreeScope(TreeScope_Element).map_err(err("tree scope"))?;
             cache
                 .SetTreeFilter(&uia.ControlViewCondition().map_err(err("control view"))?)
                 .map_err(err("tree filter"))?;
@@ -98,6 +109,7 @@ impl WinAx {
                 background,
                 uia,
                 cache,
+                focus_cache,
                 store: Vec::new(),
                 last: Vec::new(),
             })
@@ -155,6 +167,39 @@ impl WinAx {
                 }
             }
             Ok(out)
+        }
+    }
+
+    /// The element with keyboard focus, when it belongs to the target: its
+    /// cached properties only (never its value), rect still in screen pixels.
+    fn focused(&self, target: TargetBinding) -> Option<UiaElement> {
+        // SAFETY: a focus query and cached reads on this thread's UIA client.
+        unsafe {
+            let e = self.uia.GetFocusedElementBuildCache(&self.focus_cache).ok()?;
+            let pid = e.CachedProcessId().ok()? as u32;
+            if pid != target.pid {
+                return None; // the focus is in another process (a frame host, a tooltip)
+            }
+            let r = e.CachedBoundingRectangle().unwrap_or_default();
+            Some(UiaElement {
+                control_type: e.CachedControlType().map(|c| c.0).unwrap_or(0),
+                name: e.CachedName().map(|s| s.to_string()).unwrap_or_default(),
+                automation_id: e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default(),
+                help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
+                is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
+                is_password: e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true),
+                process_id: pid,
+                class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
+                is_dialog: cached_bool(&e, property::IS_DIALOG),
+                is_modal: cached_bool(&e, property::WINDOW_IS_MODAL),
+                rect: [
+                    r.left as i64,
+                    r.top as i64,
+                    (r.right - r.left) as i64,
+                    (r.bottom - r.top) as i64,
+                ],
+                ..Default::default()
+            })
         }
     }
 
@@ -283,5 +328,25 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+
+    fn focus(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Option<FocusRead> {
+        if probe::start_time(target.pid) != Some(target.start_time) {
+            return Some(FocusRead::default()); // exited, or its pid was reused
+        }
+        // The keys go to the foreground window's thread. A Store app's
+        // foreground window is the frame host's; its CoreWindow is the app's.
+        // SAFETY: a plain query.
+        let front = unsafe { GetForegroundWindow() };
+        let frontmost =
+            !front.0.is_null() && (probe::pid_of(front) == target.pid || probe::owner_of(front).0 == target.pid);
+        if !frontmost {
+            return Some(FocusRead::default());
+        }
+        let element = self.focused(target).map(|mut e| {
+            map_rects(&mut e, region, frame);
+            uia::to_ax(&e, &probe::memo_start_time())
+        });
+        Some(FocusRead { frontmost, element })
     }
 }

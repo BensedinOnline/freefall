@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{AxAction, FocusRead, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -1041,4 +1041,64 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+#[test]
+fn client_state_reports_the_focused_element_as_the_table_lists_it() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "window".into(),
+        title: Some("Delete Report 12?".into()),
+        dialog: true,
+        owner: Some(APP),
+        rect: [400, 200, 300, 160],
+        children: vec![button("OK", [600, 300, 80, 30], true)],
+        ..Default::default()
+    });
+    // Nothing to tell (the backend cannot read focus): no report at all.
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert!(!c.report_state().unwrap());
+    // The read is the bare node: the report takes the table's dialog text.
+    let read = button("OK", [600, 300, 80, 30], true);
+    *h.focus.borrow_mut() = Some(FocusRead {
+        frontmost: true,
+        element: Some(read.clone()),
+    });
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c_000000000004", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true));
+    assert!(c.report_state().unwrap());
+    let state = brain.expect("client.state");
+    assert_eq!(state["frontmost_app"], json!("FixtureApp"));
+    assert_eq!(state["ax_focus"]["role"], json!("button"));
+    assert_eq!(state["ax_focus"]["title"], json!("OK"));
+    assert!(state["ax_focus"]["context"].as_str().unwrap().contains("Delete Report 12?"));
+    assert_eq!(state["ax_focus"]["after_cmd"], json!("c_000000000004"));
+    assert_eq!(state["drive_consent"], Value::Null); // only in Drive mode
+
+    // An element the table does not list is unknown, never guessed.
+    *h.focus.borrow_mut() = Some(FocusRead {
+        frontmost: true,
+        element: Some(AxNode {
+            rect: [640, 300, 80, 30],
+            ..read.clone()
+        }),
+    });
+    assert!(c.report_state().unwrap());
+    assert_eq!(brain.expect("client.state")["ax_focus"], Value::Null);
+
+    // Another app in front: no name, no focus.
+    *h.focus.borrow_mut() = Some(FocusRead {
+        frontmost: false,
+        element: Some(read),
+    });
+    assert!(c.report_state().unwrap());
+    let state = brain.expect("client.state");
+    assert_eq!((state["frontmost_app"].clone(), state["ax_focus"].clone()), (Value::Null, Value::Null));
 }

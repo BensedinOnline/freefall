@@ -296,6 +296,13 @@ impl Input for WinInput {
     fn held(&self) -> Vec<String> {
         self.held.names()
     }
+    fn pointer(&self) -> Option<(f64, f64)> {
+        let mut p = POINT::default();
+        // SAFETY: a plain read into a valid out pointer. The client is
+        // per-monitor DPI aware, so these are physical pixels: global points.
+        unsafe { GetCursorPos(&mut p) }.ok()?;
+        Some((p.x as f64, p.y as f64))
+    }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
         self.release_with(keys::release_records)

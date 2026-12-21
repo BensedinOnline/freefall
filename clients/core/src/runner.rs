@@ -516,6 +516,10 @@ fn stay<T: Transport>(
         let ran = c.results.len() > before && c.pending() == 0;
         if ran || elapsed().saturating_sub(last_frame) >= STAY_REFRESH {
             c.capture_once()?;
+            // Where the keys go, refreshed with every frame: the brain trusts
+            // a focus report only once it arrived well after the last line
+            // that may have moved focus, so it is resent, not sent on change.
+            c.report_state()?;
             last_frame = elapsed();
             print_log(c, "capture", &mut last_log, output);
         }

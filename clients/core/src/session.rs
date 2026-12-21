@@ -160,6 +160,42 @@ pub struct Client<T: Transport> {
     refusals: Vec<InputRefusal>,
 }
 
+/// The focused element as the table lists it: same role and names, rect
+/// within a pixel. Its name for `ax_focus.title` is its title, label,
+/// placeholder or id (the first that is set); `context` is its dialog.
+pub fn focus_in_table(read: &AxElement, table: &[AxElement]) -> Option<brain::AxFocus> {
+    let close = |a: i64, b: i64| (a - b).abs() <= 1;
+    let el = table.iter().find(|e| {
+        e.role == read.role
+            && (e.title.as_ref(), e.label.as_ref(), e.id.as_ref()) == (read.title.as_ref(), read.label.as_ref(), read.id.as_ref())
+            && close(e.x, read.x)
+            && close(e.y, read.y)
+            && close(e.w, read.w)
+            && close(e.h, read.h)
+    })?;
+    let title = [&el.title, &el.label, &el.placeholder, &el.id]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_default();
+    Some(brain::AxFocus {
+        role: el.role.clone(),
+        title,
+        context: el.dialog.clone(),
+        after_cmd: None,
+    })
+}
+
+/// A point in global points to pixels of the frame `m` describes.
+fn frame_point(x: f64, y: f64, m: Mapping) -> Point {
+    let [rx, ry, rw, rh] = m.region;
+    Point {
+        x: ((x - rx) * m.frame[0] as f64 / rw).round(),
+        y: ((y - ry) * m.frame[1] as f64 / rh).round(),
+    }
+}
+
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
@@ -793,8 +829,56 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: None,
         };
         self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// `client.state` with where the keys go, from the backend's focus read:
+    /// the target's name while it is frontmost and its focused element, as
+    /// the last element table lists it (so it carries that table's dialog
+    /// text for the safety gate), with `after_cmd` naming the last command
+    /// that finished. Sent only between batches and only when the backend
+    /// can tell; a focused element the table does not list is reported as
+    /// unknown (the brain then asks). Returns whether a report went out.
+    pub fn report_state(&mut self) -> Result<bool, String> {
+        if !self.queue.is_empty() {
+            return Ok(false); // mid-batch: the focus may move under the read
+        }
+        let (Some(target), Some(&(_, m))) = (self.binding(), self.frames.back()) else {
+            return Ok(false);
+        };
+        let Some(read) = self.b.ax.focus(target, m.region, m.frame) else {
+            return Ok(false);
+        };
+        let after_cmd = self.results.last().map(|r| r.cmd_id.clone());
+        let ax_focus = match (&read.element, &self.last_table) {
+            (Some(node), Some((table, size))) if read.frontmost && *size == m.frame => {
+                // Listed by the table's own rules (names clipped the same way),
+                // so it compares with what the table holds.
+                let (one, _) = privacy::element_table(std::slice::from_ref(node), target, m.frame);
+                one.first().and_then(|el| focus_in_table(el, table)).map(|mut f| {
+                    f.after_cmd = after_cmd;
+                    f
+                })
+            }
+            _ => None,
+        };
+        let pointer = self
+            .b
+            .input
+            .pointer()
+            .map(|(x, y)| frame_point(x, y, m))
+            .unwrap_or(Point { x: 0.0, y: 0.0 });
+        let state = ClientState {
+            held: self.b.input.held(),
+            frontmost_app: privacy::frontmost_for_wire(read.frontmost.then_some(target), &self.cfg.scope),
+            pointer,
+            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus,
+        };
+        self.send(ev::CLIENT_STATE, &state)?;
+        Ok(true)
     }
 
     /// The CLI prints these once at exit, after releasing input.
