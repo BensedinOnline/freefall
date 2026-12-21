@@ -25,13 +25,14 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod popup;
 pub mod uia;
 pub mod winlist;
 
 #[cfg(windows)]
 pub mod win;
 
-use freefall_client_core::consent::Gate;
+use freefall_client_core::consent::{self, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
@@ -61,7 +62,7 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let a = match runner::parse_args_with(&args, cfg!(windows)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -100,7 +101,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     // A run without --text only checks the connection: no capture backend,
     // no input hooks; the fake ones stand in and no frame is sent. It still
     // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    let result = if a.text.is_none() && !a.stay {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -136,14 +137,28 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    // --popups: no console to ask in (an agent's MCP server started us), so
+    // the consent, the Drive consent and confirmations are Windows dialogs.
+    let gate = if a.popups {
+        Gate::new(consent::default_path(), a.yes, Box::new(popup::consent_answer))
+    } else {
+        Gate::terminal(a.yes)
+    };
+    let scope = popup::drive_scope(a.private.as_deref());
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        consent: Some(gate.sharing(disclosure(a))),
         owner_token,
+        drive_consent: a
+            .popups
+            .then(|| Box::new(move || popup::allow_drive(&scope)) as Box<dyn FnMut() -> bool>),
+        confirm: a
+            .popups
+            .then(|| Box::new(popup::confirm) as freefall_client_core::session::ConfirmAsker),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -155,6 +170,8 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
+        drive_consent: None,
+        confirm: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

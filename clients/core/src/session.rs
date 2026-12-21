@@ -85,6 +85,11 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Asks the user about one confirmation (a send, a delete, typing where the
+/// focus is unknown) and returns their answer. A client with a UI sets it;
+/// without one, `ClientConfig::confirm` answers every request.
+pub type ConfirmAsker = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -144,6 +149,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Asks the user about confirmations. None: `cfg.confirm` answers.
+    asker: Option<ConfirmAsker>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +182,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            asker: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -427,7 +435,12 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                // Esc twice ends the session: nothing is asked or approved after it.
+                let approved = !self.stopped
+                    && match self.asker.as_mut() {
+                        Some(ask) => ask(r),
+                        None => self.cfg.confirm == ConfirmPolicy::Approve,
+                    };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -609,6 +622,17 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Ask the user about each confirmation instead of answering with
+    /// `cfg.confirm` (a client with a UI: the Windows popups).
+    pub fn set_confirm_asker(&mut self, asker: ConfirmAsker) {
+        self.asker = Some(asker);
+    }
+
+    /// Commands received and not run yet (a `wait` in progress included).
+    pub fn pending(&self) -> usize {
+        self.queue.len()
     }
 
     /// Feed everything the user did since the last poll to the session.

@@ -1,0 +1,43 @@
+"""freefall_attach: argument checks and the client lookup (no process is started)."""
+
+import pytest
+
+from freefall.mcp import attach
+from freefall.mcp.attach import Attachment
+
+
+def test_attach_names_an_app_and_a_known_mode():
+    with pytest.raises(ValueError, match="mode is one of"):
+        Attachment("Notepad", "turbo")
+    with pytest.raises(ValueError, match="executable"):
+        Attachment("  ", "background")
+    a = Attachment(" Notepad ", "drive")
+    assert (a.app, a.mode) == ("Notepad", "drive")
+    assert a.url == f"ws://127.0.0.1:{a.port}/v1/session"
+    assert not a.alive()
+
+
+def test_the_client_comes_from_the_env_var_first(tmp_path, monkeypatch):
+    exe = tmp_path / "freefall-windows.exe"
+    exe.write_bytes(b"")
+    monkeypatch.setenv(attach.CLIENT_ENV, str(exe))
+    assert attach.client_path() == str(exe)
+    monkeypatch.setenv(attach.CLIENT_ENV, str(tmp_path / "missing.exe"))
+    with pytest.raises(ValueError, match="names no file"):
+        attach.client_path()
+
+
+def test_without_a_client_attach_says_how_to_name_one(tmp_path, monkeypatch):
+    monkeypatch.delenv(attach.CLIENT_ENV, raising=False)
+    monkeypatch.setattr(attach.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(attach.shutil, "which", lambda name: None)
+    with pytest.raises(ValueError, match=attach.CLIENT_ENV):
+        attach.client_path()
+
+
+def test_reason_prefers_error_lines():
+    a = Attachment("Notepad", "background")
+    for line in ("client: session s_1", "client: error: drive mode: you did not allow it", "client: bye"):
+        a.lines.append(line)
+    assert a.reason() == "client: error: drive mode: you did not allow it"
+    a.stop()  # nothing started: a no-op

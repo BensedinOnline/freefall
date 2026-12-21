@@ -19,7 +19,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsker, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,9 +33,24 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// `--stay`: keep the session open after the task (or with no task):
+    /// keep sending frames and element tables and run every command the
+    /// brain sends (MCP `act` from another agent, for one) until Esc twice,
+    /// the brain closing the session, or `--seconds` (0: no limit).
+    pub stay: bool,
+    /// `--popups`: ask in Windows dialogs instead of the terminal (consent
+    /// before the first frame, Drive consent, confirmations). For a client
+    /// started without a console, by an agent's MCP server.
+    pub popups: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_with(args, false)
+}
+
+/// [`parse_args`] for a client that has a consent UI (`drive_ui`): it may
+/// run Drive mode, asking the user first with `--popups`.
+pub fn parse_args_with(args: &[String], drive_ui: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -44,7 +59,10 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        stay: false,
+        popups: false,
     };
+    let mut seconds_given = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -53,9 +71,14 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--seconds" => {
+                a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?;
+                seconds_given = true;
+            }
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--stay" => a.stay = true,
+            "--popups" => a.popups = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -68,8 +91,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // A client with a consent UI (Windows popups) asks before the first frame
+    // of a Drive session; the user's yes is the drive_consent it sends.
+    if a.mode == Mode::Drive && !(drive_ui && a.popups && !a.fake) {
+        return Err(if drive_ui {
+            "drive mode asks you first in a dialog: add --popups".into()
+        } else {
+            "drive mode needs the app's consent flow, which this headless client does not have".into()
+        });
+    }
+    // A session that stays has no time limit unless one is given.
+    if a.stay && !seconds_given {
+        a.seconds = 0;
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -82,7 +115,11 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--stay] [--popups]";
+
+/// How often a session that stays sends a frame while nothing happens; one
+/// goes out right after each batch of commands too.
+const STAY_REFRESH: Duration = Duration::from_millis(500);
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -167,6 +204,11 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Asks the user before the first frame of a Drive session (the Windows
+    /// popup); its answer is the session's drive_consent. None: no consent.
+    pub drive_consent: Option<Box<dyn FnMut() -> bool>>,
+    /// Asks the user about each confirmation. None: every one is denied.
+    pub confirm: Option<ConfirmAsker>,
 }
 
 impl RunHooks {
@@ -178,6 +220,8 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            drive_consent: None,
+            confirm: None,
         }
     }
 }
@@ -215,6 +259,14 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        // Before anything connects: the user's yes is what session.create
+        // carries as drive_consent, and a no ends the run here.
+        if !hooks.drive_consent.as_mut().is_some_and(|ask| ask()) {
+            return Err("drive mode: you did not allow Freefall to use your mouse and keyboard".into());
+        }
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -236,6 +288,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = hooks.confirm.take() {
+        c.set_confirm_asker(ask);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -248,10 +303,10 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.text.is_none() && !a.stay {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
@@ -268,6 +323,22 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    if a.stay {
+        if let Some(text) = &a.text {
+            c.send_text(text)?;
+        }
+        output(STAYING.into());
+        let start = Instant::now();
+        let outcome = stay(&mut c, a.seconds, || start.elapsed(), &mut output);
+        let released = c.release_input();
+        if !released.is_empty() {
+            output(format!("released: {}", released.join(", ")));
+        }
+        return outcome;
+    }
+    let Some(text) = &a.text else {
+        unreachable!("a run without --text and without --stay returned above")
+    };
     c.send_text(text)?;
     let start = Instant::now();
     let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
@@ -368,6 +439,87 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// Printed once a session that stays is ready for commands.
+pub const STAYING: &str = "staying: the session stays open for commands; Esc twice ends it";
+
+/// Keep a session open: answer the brain, run its commands, and send a frame
+/// right after each batch and every [`STAY_REFRESH`] meanwhile, printing
+/// results, replies and log lines as they come. Ends `Ok` on Esc twice or
+/// when `seconds` (0: no limit) are up; an error when the brain closes the
+/// session or the connection fails.
+fn stay<T: Transport>(
+    c: &mut Client<T>,
+    seconds: u64,
+    mut elapsed: impl FnMut() -> Duration,
+    output: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let budget = (seconds > 0).then(|| Duration::from_secs(seconds));
+    let mut last_frame = elapsed();
+    let (mut results, mut said) = (c.results.len(), c.said.len());
+    let mut hints = c.refusal_hints().count();
+    // A hidden target logs the same refusal on every capture: say it once
+    // until something else is logged.
+    let mut last_log: Option<String> = None;
+    fn print_log<T: Transport>(
+        c: &mut Client<T>,
+        prefix: &str,
+        last_log: &mut Option<String>,
+        output: &mut dyn FnMut(String),
+    ) {
+        for line in std::mem::take(&mut c.log) {
+            if last_log.as_deref() != Some(line.as_str()) {
+                output(format!("{prefix}: {line}"));
+                *last_log = Some(line);
+            }
+        }
+    }
+    loop {
+        if budget.is_some_and(|b| elapsed() >= b) {
+            output("staying: time is up".into());
+            return Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+            return Ok(());
+        }
+        let before = c.results.len();
+        c.pump(Duration::from_millis(50))?;
+        for r in &c.results[results..] {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        results = c.results.len();
+        for s in &c.said[said..] {
+            output(format!("say: {s}"));
+        }
+        said = c.said.len();
+        // Windows Background input refusals, one hint per command (public #900).
+        let new_hints: Vec<String> = c.refusal_hints().skip(hints).collect();
+        hints += new_hints.len();
+        for hint in new_hints {
+            output(hint);
+        }
+        print_log(c, "log", &mut last_log, output);
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+            return Ok(());
+        }
+        // A batch just finished: the brain (and the agent behind it) sees
+        // its effect at once instead of on the next refresh.
+        let ran = c.results.len() > before && c.pending() == 0;
+        if ran || elapsed().saturating_sub(last_frame) >= STAY_REFRESH {
+            c.capture_once()?;
+            last_frame = elapsed();
+            print_log(c, "capture", &mut last_log, output);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +810,170 @@ mod tests {
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stay_needs_no_text_and_has_no_time_limit_by_default() {
+        let a = parse_args(&s(&["--stay", "--mode", "background", "--private", "Notepad"])).unwrap();
+        assert!(a.stay && a.text.is_none());
+        assert_eq!(a.seconds, 0, "a session that stays runs until Esc twice");
+        let a = parse_args(&s(&["--stay", "--seconds", "90"])).unwrap();
+        assert_eq!(a.seconds, 90, "a limit that is given is kept");
+        assert_eq!(parse_args(&s(&["--text", "hi"])).unwrap().seconds, 30);
+    }
+
+    #[test]
+    fn drive_needs_a_client_with_dialogs_and_popups() {
+        let drive = |flags: &[&str], ui| parse_args_with(&s(flags), ui);
+        assert!(drive(&["--mode", "drive"], false).is_err(), "no consent UI");
+        assert!(
+            drive(&["--mode", "drive"], true).unwrap_err().contains("--popups"),
+            "the dialogs ask first"
+        );
+        assert!(drive(&["--mode", "drive", "--popups", "--fake"], true).is_err());
+        let a = drive(&["--mode", "drive", "--popups", "--private", "Notepad"], true).unwrap();
+        assert_eq!((a.mode, a.popups), (Mode::Drive, true));
+    }
+
+    #[test]
+    fn a_drive_run_the_user_refuses_never_connects() {
+        let a = parse_args_with(&s(&["--mode", "drive", "--popups", "--text", "hi"]), true).unwrap();
+        let mut hooks = RunHooks::fake();
+        hooks.drive_consent = Some(Box::new(|| false));
+        // An address nothing listens on: the refusal comes before any connect.
+        let a = Args {
+            brain: "ws://127.0.0.1:9/v1/session".into(),
+            ..a
+        };
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert!(err.contains("did not allow"), "{err}");
+    }
+
+    #[test]
+    fn a_session_that_stays_runs_each_batch_and_sends_a_frame_after_it() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let grabs_before = *h.grabs.borrow();
+        // Two batches, as two MCP `act` calls would send them.
+        for (i, line) in ["click 10 10", "click 20 20"].iter().enumerate() {
+            let cmds = json!({"cmds": [{
+                "cmd_id": format!("c_{i}"), "line": line, "mode": "background", "seq": 1, "frame_seq": 1
+            }]});
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, i as u64 + 2, &cmds))
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        // The clock stands still (no refresh by time) until the budget ends it.
+        let mut ticks = 0u64;
+        let outcome = stay(
+            &mut c,
+            5,
+            || {
+                ticks += 1;
+                Duration::from_secs(if ticks > 20 { 5 } else { 0 })
+            },
+            &mut |l| out.push(l),
+        );
+        assert_eq!(outcome, Ok(()));
+        assert!(out.iter().any(|l| l.starts_with("c_0 ok=true")), "{out:?}");
+        assert!(out.iter().any(|l| l.starts_with("c_1 ok=true")), "{out:?}");
+        assert_eq!(out.last().map(String::as_str), Some("staying: time is up"));
+        assert!(
+            *h.grabs.borrow() >= grabs_before + 2,
+            "a frame right after each batch, not only on the refresh"
+        );
+    }
+
+    #[test]
+    fn a_session_that_stays_ends_on_esc_twice() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let mut polls = 0;
+        c.set_user_monitor(Box::new(move || {
+            polls += 1;
+            if polls == 3 {
+                vec![esc(1.0), esc(1.3)]
+            } else {
+                vec![]
+            }
+        }));
+        let mut out = Vec::new();
+        let outcome = stay(&mut c, 0, || Duration::ZERO, &mut |l| out.push(l));
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(out.last().map(String::as_str), Some("stopped: Esc pressed twice"));
+    }
+
+    #[test]
+    fn a_confirmation_goes_to_the_asker_and_its_answer_goes_back() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        for answer in [true, false] {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = asked.clone();
+            c.set_confirm_asker(Box::new(move |r| {
+                log.borrow_mut().push(r.summary.clone());
+                answer
+            }));
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            let confirm = json!({"confirm_id": "k_1", "summary": "send the email", "countdown_s": 5.0});
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 2, &confirm))
+                .unwrap();
+            c.pump(Duration::from_secs(1)).unwrap();
+            assert_eq!(*asked.borrow(), ["send the email"]);
+            let reply = loop {
+                let Ok(Some(Incoming::Text(t))) = brain.recv(Duration::from_secs(1)) else {
+                    panic!("no confirm reply");
+                };
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == ev::CONFIRM_REPLY {
+                    break v;
+                }
+            };
+            assert_eq!(reply["data"]["approved"], answer);
+        }
     }
 
     #[test]

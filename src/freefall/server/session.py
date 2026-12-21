@@ -1741,13 +1741,29 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                return dict(
+                if not self.local:
+                    # An app client sends a frame every half second or so (and
+                    # right after each batch): wait briefly for one newer than
+                    # this request, so an agent sees the screen as it is now.
+                    seq = f.seq
+                    f = await self.ring.wait_for(lambda frame: frame.seq > seq, 1.0) or self.ring.newest()
+                out = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
+                    width=f.width,
+                    height=f.height,
                     label=self.status,
                     mode=self.mode,
+                    target_app=self.target_app,
                     tasks=await self.call("tasks"),
                 )
+                if self.target_app and not self.local:
+                    # The bound app's accessibility elements for this frame, as a
+                    # planner turn lists them: act on them with `press #N`,
+                    # `type #N "text"` or `focus #N`. App text is untrusted.
+                    table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.5)
+                    out["elements"] = table.lines() if table else []
+                return out
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":
