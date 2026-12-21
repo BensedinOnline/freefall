@@ -14,7 +14,10 @@ Same boundary as the ChatGPT plan provider (providers/chatgpt.py):
 
 Only a ChatGPT sign-in can be used as a model today (`chatgpt:`). Anthropic's
 terms do not let other apps route requests through a Claude Free, Pro, Max or
-Ultra plan, so a signed-in Claude Code leads to an Anthropic API key instead.
+Ultra plan, so a signed-in Claude Code leads to an Anthropic API key for the
+planner instead. A signed-in Claude Code can still drive Freefall as the agent
+(`freefall ask`, freefall/ask.py): Claude Code runs as itself, with Freefall's
+MCP tools, and Freefall sends no model request through the plan.
 There is no Antigravity route yet. Kept in step with
 app/Sources/FreefallCore/AgentAccounts.swift.
 """
@@ -91,7 +94,7 @@ CLIS = (
         "claude",
         ("auth", "status"),
         "Claude",
-        "an Anthropic API key (other apps may not use a Claude plan)",
+        "freefall ask (Claude Code drives Freefall); the planner itself needs an Anthropic API key",
         _classify_claude,
     ),
     AgentCLI(
@@ -119,7 +122,7 @@ def find(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = N
         if folder in seen or not chatgpt._safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = chatgpt.trusted_executable(os.path.join(folder, cli.binary))
+        found = chatgpt.trusted_executable(os.path.join(folder, chatgpt.exe_name(cli.binary)))
         if found:
             return found
     return None

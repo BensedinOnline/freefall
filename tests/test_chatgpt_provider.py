@@ -119,9 +119,11 @@ def unexpected_status(_):
 
 
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """A platform with no getuid that is not Windows (Windows trusts its protected
+    folders instead). Neither discovery nor an explicit path can establish trust."""
     exe = make_exe(tmp_path / "bin/codex")
     monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr(chatgpt, "WINDOWS", False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", str(exe.parent))
     monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
@@ -885,3 +887,63 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
         f"{len(safety)} safety check(s) allow, final state {final['state']}"
     )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows trust rule")
+def test_windows_finds_codex_exe_in_a_protected_folder_only(tmp_path, monkeypatch):
+    """Windows: a codex.exe under the profile or Program Files is trusted, also
+    the one npm ships inside its package; a .cmd wrapper or a folder other users
+    may write to is not."""
+    home, shared = tmp_path / "home", tmp_path / "shared"
+    npm_exe = home / "AppData/Roaming/npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe"
+    for exe in (npm_exe, shared / "codex.exe"):
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ")
+    (home / "AppData/Roaming/npm/codex.cmd").write_text("@echo off")
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData/Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData/Local"))
+    for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot"):
+        monkeypatch.setenv(k, str(tmp_path / "none" / k))
+    monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
+    env = {"PATH": f"{shared};{home / 'AppData/Roaming/npm'}"}
+
+    assert chatgpt.ownership_issue() is None
+    assert chatgpt.find_codex(env=env, home=home) == str(npm_exe)
+    assert chatgpt.trusted_executable(shared / "codex.exe") is None
+    assert chatgpt.trusted_executable(home / "AppData/Roaming/npm/codex.cmd") is None
+    assert chatgpt.find_codex(Config(codex_bin=str(shared / "codex.exe")), env=env, home=home) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows environment names")
+def test_windows_child_env_keeps_what_windows_needs_and_no_keys(tmp_path):
+    env = {
+        "SystemRoot": r"C:\Windows",
+        "USERPROFILE": str(tmp_path),
+        "TEMP": str(tmp_path),
+        "APPDATA": str(tmp_path),
+        "OPENAI_API_KEY": "sk-secret",
+        "ANTHROPIC_API_KEY": "sk-ant-secret",
+        "CODEX_HOME": str(tmp_path / ".codex"),
+    }
+    out = chatgpt.child_env(str(tmp_path / "codex.exe"), env, tmp_path)
+    assert {"SystemRoot", "USERPROFILE", "TEMP", "APPDATA", "CODEX_HOME", "PATH"} <= set(out)
+    assert "OPENAI_API_KEY" not in out and "ANTHROPIC_API_KEY" not in out
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Codex process on Windows")
+def test_windows_streams_lines_from_a_locked_down_codex_process(tmp_path):
+    """The whole path on Windows with the stub as Codex: the lockdown command
+    line, the app-server over stdio with the trimmed Windows environment, and
+    the tool's lines coming back as text."""
+    import subprocess
+
+    stub = [sys.executable, str(STUB)]
+
+    def run(argv, timeout=15):
+        return subprocess.run([*stub, *argv[1:]], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+    argv = [*stub, *chatgpt.launch_argv("codex.exe", run)[1:]]
+    provider = chatgpt.ChatGPTProvider(argv=argv, workdir=str(tmp_path / "workdir"))
+    text = collect(provider)
+    assert "press cmd+t" in text and 'done "opened a new Safari tab"' in text
