@@ -34,6 +34,80 @@ def running() -> list[dict]:
     return out
 
 
+# Everyday names for apps whose program is called something else.
+ALIASES = {
+    "calculator": "CalculatorApp",
+    "calc": "CalculatorApp",
+    "word": "WINWORD",
+    "excel": "EXCEL",
+    "powerpoint": "POWERPNT",
+    "outlook": "olk",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "file explorer": "explorer",
+    "files": "explorer",
+    "settings": "SystemSettings",
+    "teams": "ms-teams",
+    "terminal": "WindowsTerminal",
+    "google chrome": "chrome",
+    "paint": "mspaint",
+}
+
+
+def resolve(name: str, windows: list[dict] | None = None) -> str:
+    """The program name freefall_attach needs for `name`: an open app's
+    executable name matched without case (`notepad` -> Notepad), an everyday
+    name (Calculator -> CalculatorApp, Word -> WINWORD), or an app whose
+    window title names it. Unknown names come back unchanged."""
+    wanted = name.strip().removesuffix(".exe").removesuffix(".EXE")
+    low = wanted.lower()
+    windows = running() if windows is None else windows
+    apps = [w["app"] for w in windows]
+    for app in apps:
+        if app.lower() == low:
+            return app
+    alias = ALIASES.get(low)
+    if alias:
+        for app in apps:
+            if app.lower() == alias.lower():
+                return app
+        return alias
+    for w in windows:  # "Brave" when the program is brave; "Spotify Premium" in a title
+        if low and low in w["title"].lower() and len(low) >= 4:
+            return w["app"]
+    return wanted
+
+
+def bring_to_front(app: str) -> bool:
+    """Put `app`'s window in front (Drive mode sends real keys only while its
+    app is in front). Joins the input of the window now in front for a
+    moment, which Windows requires before it lets another process take the
+    foreground; no key is pressed. True when the app is in front after it."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    mine = [w for w in _windows() if w[1].lower() == app.lower() and not w[3]]
+    if not mine:
+        return False
+    hwnd = mine[0][0]
+    fg = user32.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+    me = kernel32.GetCurrentThreadId()
+    other = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    joined = bool(other and other != me and user32.AttachThreadInput(me, other, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if joined:
+            user32.AttachThreadInput(me, other, False)
+    hwnd_t = wintypes.HWND(hwnd)
+    return user32.GetForegroundWindow() == hwnd_t.value
+
+
 def restore_minimized(app: str) -> int:
     """When every window of `app` is minimized, restore them without taking
     the focus (Freefall acts only in windows it can see). Returns how many
@@ -94,6 +168,24 @@ def _windows() -> list[tuple[int, str, str, bool]]:
         finally:
             kernel32.CloseHandle(h)
 
+    child_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, child_proc, wintypes.LPARAM]
+
+    def store_app(frame, frame_pid: int) -> str | None:
+        found: list[str] = []
+
+        @child_proc
+        def child(hwnd, _):
+            cpid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(cpid))
+            if cpid.value != frame_pid:
+                found.append(exe_of(cpid.value))
+                return False
+            return True
+
+        user32.EnumChildWindows(frame, child, 0)
+        return found[0] if found and found[0] else None
+
     out: list[tuple[int, str, str, bool]] = []
     proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -112,6 +204,10 @@ def _windows() -> list[tuple[int, str, str, bool]]:
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         app = exe_of(pid.value)
+        if app.lower() == "applicationframehost":
+            # A Store app (Calculator, Settings) draws in a CoreWindow inside
+            # this frame; the app is the CoreWindow's process.
+            app = store_app(hwnd, pid.value) or ""
         if app and app.lower() not in _SKIP and buf.value.strip() not in ("Program Manager",):
             out.append((hwnd, app, buf.value[:MAX_TITLE], bool(user32.IsIconic(hwnd))))
         return True

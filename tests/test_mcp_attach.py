@@ -50,3 +50,41 @@ def test_reason_leads_with_the_clients_sentence_not_the_window_list():
     for n in range(20):
         a.lines.append(f'client:   "window {n}" app.exe (pid {n}): zero size')
     assert a.reason() == 'no visible window of an app named "Notepad"; start it first.'
+
+
+def test_everyday_app_names_resolve_to_the_program():
+    from freefall.mcp.apps import resolve
+
+    windows = [
+        {"app": "CalculatorApp", "title": "Calculator"},
+        {"app": "Notepad", "title": "agent.log - Notepad"},
+        {"app": "brave", "title": "news - Google Search - Brave"},
+        {"app": "WINWORD", "title": "Report.docx - Word"},
+    ]
+    assert resolve("Calculator", windows) == "CalculatorApp"
+    assert resolve("notepad.exe", windows) == "Notepad"
+    assert resolve("Brave", windows) == "brave"
+    assert resolve("word", windows) == "WINWORD"
+    assert resolve("excel", windows) == "EXCEL"  # not open: the program name to start and attach
+    assert resolve("SomethingElse", windows) == "SomethingElse"
+    assert resolve("doc", windows) == "doc"  # too short to match inside a title
+
+
+def test_attaching_to_the_same_app_again_keeps_the_running_session(monkeypatch):
+    import asyncio
+
+    from freefall.mcp import Bridge
+
+    class Alive:
+        app, mode = "Notepad", "background"
+
+        def alive(self):
+            return True
+
+        def status(self):
+            return {"app": self.app, "attached": True, "kept": True}
+
+    b = Bridge()
+    b.attached = Alive()
+    monkeypatch.setattr("freefall.mcp.apps.running", lambda: [{"app": "Notepad", "title": "x - Notepad"}])
+    assert asyncio.run(b.attach("notepad", "background"))["kept"] is True

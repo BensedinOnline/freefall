@@ -644,3 +644,51 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+def test_act_and_attach_return_the_screen_after_them():
+    """One model turn per step: act (on an attached app) and attach hand back the
+    new element list and screenshot, so no separate freefall_observe is needed."""
+
+    class Attached:
+        app, mode = "Notepad", "background"
+
+        def alive(self):
+            return True
+
+        def status(self):
+            return {"app": "Notepad", "attached": True}
+
+    class FakeBridge:
+        attached = None
+        calls: list = []
+
+        async def attach(self, app, mode):
+            self.attached = Attached()
+            return self.attached.status()
+
+        async def call(self, op, **args):
+            self.calls.append(op)
+            if op == "observe":
+                return {"jpeg": "AAAA", "width": 10, "height": 10, "elements": ['#1 edit "Text editor" @5,5']}
+            if op == "act":
+                return [f"ok {line}" for line in args["lines"]]
+            raise AssertionError(op)
+
+        async def close(self):
+            pass
+
+    async def run():
+        b = FakeBridge()
+        async with create_connected_server_and_client_session(build(b)) as c:
+            first = (await c.call_tool("freefall_attach", {"app": "Notepad"})).content
+            assert '"attached": true' in first[0].text and "#1 edit" in first[1].text
+            assert first[2].mimeType == "image/jpeg"
+            after = (await c.call_tool("freefall_act", {"lines": ['type #1 "hi"']})).content
+            assert "ok type #1" in after[0].text and "#1 edit" in after[1].text
+            assert after[2].mimeType == "image/jpeg"
+            lean = (await c.call_tool("freefall_act", {"lines": ["press #1"], "screenshot": False})).content
+            assert len(lean) == 2 and all(part.type == "text" for part in lean)
+        assert b.calls == ["observe", "act", "observe", "act", "observe"]
+
+    asyncio.run(run())

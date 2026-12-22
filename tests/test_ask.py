@@ -150,3 +150,45 @@ def test_the_result_is_not_printed_twice(tmp_path, monkeypatch):
     out = io.StringIO()
     assert ask.ask("x", config=Cfg(), out=out, claude="unused") == 0
     assert out.getvalue().count("Added the line.") == 1
+
+
+def test_a_warm_session_answers_task_after_task_in_one_process(tmp_path, monkeypatch):
+    fake = tmp_path / "warm_claude.py"
+    fake.write_text(
+        "import json, os, sys\n"
+        "say = lambda e: print(json.dumps(e), flush=True)\n"
+        "say({'type': 'system', 'subtype': 'init', 'tools': ['mcp__freefall__freefall_act'],"
+        " 'mcp_servers': [{'name': 'freefall', 'status': 'connected'}]})\n"
+        "for n, line in enumerate(sys.stdin, start=1):\n"
+        "    text = json.loads(line)['message']['content'][0]['text']\n"
+        "    say({'type': 'result', 'is_error': False, 'result': f'{os.getpid()} task {n}: {text}',"
+        " 'num_turns': 1, 'duration_ms': 10})\n"
+    )
+    seen = {}
+
+    def fake_argv(claude, model=None, python=None, warm=False):
+        seen["warm"] = warm
+        return [sys.executable, str(fake)]
+
+    monkeypatch.setattr(ask, "argv", fake_argv)
+
+    class Cfg:
+        data_dir = str(tmp_path / "data")
+
+    w = ask.WarmClaude(config=Cfg(), claude="unused")
+    lines: list[str] = []
+    assert w.run("open notepad", lines.append) == 0
+    assert w.run("now type hello", lines.append) == 0
+    results = [line for line in lines if " task " in line]
+    assert [r.split(" ", 1)[1] for r in results] == ["task 1: open notepad", "task 2: now type hello"]
+    assert len({r.split()[0] for r in results}) == 1  # the same process answered both
+    assert seen["warm"] is True
+    w.close()
+    assert not w.alive()
+
+
+def test_the_warm_prompt_keeps_the_app_attached():
+    a = ask.argv("claude.exe", warm=True)
+    assert a[a.index("--input-format") + 1] == "stream-json"
+    assert "stay attached" in a[a.index("--append-system-prompt") + 1]
+    assert "--input-format" not in ask.argv("claude.exe")

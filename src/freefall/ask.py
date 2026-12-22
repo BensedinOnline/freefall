@@ -24,6 +24,7 @@ itself; it only starts the CLI and shows what it does.
 from __future__ import annotations
 
 import json
+import queue
 import os
 import subprocess
 import sys
@@ -43,16 +44,10 @@ PROMPT = """\
 You are operating apps on the user's Windows PC through Freefall's MCP tools, for one task the \
 user started from Freefall. Nobody can answer you during this run: work on your own and report at the end.
 
-How:
-- freefall_apps lists the open apps (freefall_open_app starts one by program name). Then \
-freefall_attach(app, mode): background by default (acts inside the app without the user's mouse); \
-drive when a step needs keyboard shortcuts, moving focus or typing outside a listed element (the user \
-allows Drive in a dialog).
-- Then loop: freefall_observe, freefall_act, freefall_observe again to check what happened. Prefer \
-`type #N "text"` and `press #N` from the element list; the numbers change when the app changes, so \
-observe before acting. Coordinates are screenshot pixels.
-- In drive mode, leave about 1.5 seconds between an act that clicks or presses keys and one that types \
-or presses Enter, so Freefall knows where the keys go and does not have to ask the user.
+How (be quick: every tool call costs the user time):
+- If the task names an app, attach to it directly; call freefall_apps once only when you need the exact name (freefall_open_app starts one by program name).
+- freefall_attach(app, mode) returns the app's screen and its `#N` elements. Mode: background acts inside the app without the user's mouse; use drive from the start for browsers, keyboard shortcuts, moving focus or typing outside a listed element (switching later asks the user again).
+- freefall_act runs lines and returns the screen after them: do not call freefall_observe after it. Send every line you already know in one act (e.g. `type #N "text"` then `press enter`). Prefer `type #N` and `press #N` from the latest element list; numbers change when the app changes. Coordinates are screenshot pixels. Pass screenshot=false when the element list is enough.
 - Call freefall_detach when you are done, or when you stop.
 
 Safety:
@@ -134,15 +129,26 @@ def mcp_config(python: str | None = None) -> dict:
     }
 
 
-def argv(claude: str, model: str | None = None, python: str | None = None) -> list[str]:
+WARM_PROMPT = """
+This session stays open: the user's tasks arrive one after another, and a task may refer to an \
+earlier one ("now reply to it"). After a task, stay attached (do not call freefall_detach) unless \
+you are done with that app; Freefall detaches when the session ends. Attaching again to the app you \
+are attached to is instant.
+"""
+
+
+def argv(claude: str, model: str | None = None, python: str | None = None, warm: bool = False) -> list[str]:
     """`claude -p` locked to Freefall's tools. The task goes on stdin: several
-    options take lists and would swallow a task given as an argument."""
+    options take lists and would swallow a task given as an argument. `warm`:
+    tasks arrive as stream-json messages on stdin, one after another, in one
+    session (WarmClaude)."""
     out = [
         claude,
         "-p",
         "--output-format",
         "stream-json",
         "--verbose",
+        *(["--input-format", "stream-json"] if warm else []),
         "--no-session-persistence",
         "--permission-mode",
         "dontAsk",
@@ -150,7 +156,7 @@ def argv(claude: str, model: str | None = None, python: str | None = None) -> li
         "--mcp-config",
         json.dumps(mcp_config(python), separators=(",", ":")),
         "--append-system-prompt",
-        PROMPT,
+        PROMPT + (WARM_PROMPT if warm else ""),
     ]
     if model:
         out += ["--model", model]
@@ -293,12 +299,17 @@ def ask(
         say("stopped")
         return 1
     proc.wait()
+    return _finish(progress, say, proc.returncode)
+
+
+def _finish(progress: "Progress", say: Callable[[str], None], returncode: int | None) -> int:
+    """Print a task's result line and return ask()'s exit code."""
     if progress.auth_failed:
         say(SIGN_IN_HINT)
         return 2
     r = progress.result
     if not r:
-        say(f"Claude Code ended without a result (exit {proc.returncode})")
+        say(f"Claude Code ended without a result (exit {returncode})")
         return 1
     final = str(r.get("result") or "").strip()
     if final and final != getattr(progress, "last_text", ""):  # the last message is usually the result
@@ -306,3 +317,106 @@ def ask(
     seconds = (r.get("duration_ms") or 0) / 1000
     say(f"({r.get('num_turns', '?')} turns, {seconds:.0f} s)")
     return 1 if r.get("is_error") else 0
+
+
+class WarmClaude:
+    """One Claude Code session that stays open between tasks (the tray): no
+    start-up per task, Freefall stays attached to the app, and a task can
+    refer to the one before. Tasks run one at a time."""
+
+    def __init__(self, config: Any = None, model: str | None = None, claude: str | None = None):
+        self.config, self.model, self.claude = config, model, claude
+        self.proc: subprocess.Popen | None = None
+        self._lines: "queue.Queue[str | None]" = queue.Queue()
+        self.last_used = time.monotonic()
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _start(self, say: Callable[[str], None]) -> bool:
+        claude = self.claude or find_claude(self.config)
+        if not claude:
+            say(INSTALL_HINT)
+            return False
+        try:
+            self.proc = subprocess.Popen(
+                argv(claude, self.model, warm=True),
+                cwd=workdir(self.config),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        except OSError as exc:
+            say(f"could not start Claude Code ({exc.strerror or exc})")
+            return False
+        self._lines = queue.Queue()
+        proc, lines = self.proc, self._lines
+
+        def read():
+            for line in proc.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=read, daemon=True).start()
+        return True
+
+    def run(self, task: str, say: Callable[[str], None], minutes: float = 15.0) -> int:
+        """Do one task in the open session; print progress with `say`. Exit
+        codes as ask()."""
+        task = task.strip()
+        if not task:
+            return 2
+        if not self.alive() and not self._start(say):
+            return 2
+        assert self.proc and self.proc.stdin
+        message = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": task}]}}
+        try:
+            self.proc.stdin.write(json.dumps(message) + "\n")
+            self.proc.stdin.flush()
+        except OSError:
+            self.stop()
+            say("Claude Code ended; starting it again")
+            return self.run(task, say, minutes)
+        progress = Progress(say)
+        deadline = time.monotonic() + minutes * 60
+        while progress.result is None:
+            try:
+                line = self._lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                say(f"stopping: no result after {minutes:g} minutes")
+                self.stop()
+                return 1
+            if line is None:  # Claude Code exited
+                break
+            progress.feed([line])
+        self.last_used = time.monotonic()
+        return _finish(progress, say, None if self.alive() else self.proc.returncode)
+
+    def close(self, wait: float = 5.0) -> None:
+        """End the session the normal way: Claude Code exits at the end of its
+        input, and the Freefall MCP server detaches as it ends."""
+        if not self.alive():
+            return
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(wait)
+        except (OSError, subprocess.TimeoutExpired):
+            self.stop()
+
+    def stop(self) -> None:
+        """End it now, with everything it started (a task in progress)."""
+        if not self.alive():
+            return
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            self.proc.kill()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
