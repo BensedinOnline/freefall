@@ -46,6 +46,7 @@ from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
+    UNKNOWN_FOCUS,
     AX_FOCUS_FAILED,
     CHORD_MODIFIERS,
     FOCUS_KEYS,
@@ -876,6 +877,11 @@ class Brain:
         (client.state `ax_focus`), as an element dict; None here."""
         return None
 
+    async def _await_focus_report(self, timeout: float = 0.0, step: float = 0.05) -> bool:
+        """Wait for a client focus report that counts (a session brain does,
+        server/dispatch.py); False here: no client reports focus."""
+        return False
+
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
         reports from the client no longer count."""
@@ -1398,7 +1404,19 @@ class Brain:
                 f"{cmd.as_written} refused: move the pointer to the start point first (move X Y), then hold mouse."
             )
         else:
-            verdict = await self._finalize(cmd, await assessment)
+            first = await assessment
+            if first.action == "confirm" and first.reason == UNKNOWN_FOCUS and not self._stopping():
+                # Assessed while the line was streamed, before the lines that
+                # moved focus had run (press ctrl+l, type a web address, press
+                # return). Now they have: wait briefly for the client's focus
+                # report and check the line again against it, rather than ask
+                # because the focus was not known yet. The gate still decides:
+                # Return in a chat composer asks either way.
+                if await self._await_focus_report() and (focus := self.client_focus()):
+                    context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                    first = await self.gate.assess(cmd, frame, context, **{**(plan or {}), "targets": [focus]})
+                    self._log("focus_recheck", line=cmd.raw, verdict=first.action)
+            verdict = await self._finalize(cmd, first)
         timing.extra["verdict"] = verdict.action
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend

@@ -363,6 +363,12 @@ WINDOWS_DENY_TEXT_V1 = re.compile(
 )
 
 
+# The floor reason for Space or Return (or a typed Tab) when the gate cannot
+# name what has keyboard focus; the planner checks such a line again once the
+# client reports focus (brain/loop.py _dispatch).
+UNKNOWN_FOCUS = "the focused element is unknown"
+
+
 def windows_deny_v1(text: str) -> bool:
     """windows_deny with WINDOWS_DENY_TEXT_V1."""
     if WINDOWS_DENY_TEXT_V1.search(text):
@@ -2197,7 +2203,7 @@ class SafetyGate:
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
@@ -2214,7 +2220,7 @@ class SafetyGate:
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".

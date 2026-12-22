@@ -36,6 +36,8 @@ def is_own_app(app: str) -> bool:
     """The task box itself (python.exe, python3.13.exe, pythonw.exe, freefall.exe)."""
     name = app.lower()
     return name.startswith("python") or name in {"py", "pyw", "freefall"}
+
+
 AUTO_HIDE_MS = 10_000
 UPDATE_EVERY_S = 24 * 3600
 AUTO_SEND_MS = 1500  # after speaking, the words are sent this long later unless a key is pressed
@@ -440,6 +442,15 @@ class App:
                     self.warm = WarmClaude(config=self.config, model=self.settings.get("model") or None)
                 self.task = WarmTask(self.warm, text, self.lines, app)
             else:
+                if app is None:
+                    # No scope chip, but the task names an open app ("draw a
+                    # santa in Brave"): bind the task to it, so Freefall sees
+                    # and drives only that app and Drive asks for it alone
+                    # (an answer the client can remember), not the screen.
+                    from ..mcp.apps import named_app
+
+                    named = named_app(text)
+                    app = None if named is None or is_own_app(named) else named
                 self.task = Task(text, engine, self.lines, app)
         except OSError as exc:
             self.bar.answer(f"Could not start: {exc}", ok=False)

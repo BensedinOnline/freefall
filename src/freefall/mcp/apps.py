@@ -78,6 +78,36 @@ def resolve(name: str, windows: list[dict] | None = None) -> str:
     return wanted
 
 
+# Everyday names that are also ordinary words count only after "in", "into",
+# "on", "open", "using" or "with" ("in Word", not "a word").
+COMMON_WORDS = {"word", "files", "settings", "paint", "terminal", "calc", "teams", "outlook"}
+_LEAD = r"(?:in|into|on|open|using|with|v|u)\s+(?:the\s+)?"
+
+
+def named_app(text: str, windows: list[dict] | None = None) -> str | None:
+    """The open app a task names ("draw a santa in Brave" -> brave), when it
+    names exactly one: an open program's name, or an everyday name of one
+    (Calculator, Word). None when it names none, several, or one that is not
+    open (Freefall acts only in open apps)."""
+    import re
+
+    windows = running() if windows is None else windows
+    apps = {w["app"].lower(): w["app"] for w in windows if w.get("app")}
+    found: dict[str, int] = {}
+    low = text.lower()
+    for name, app in apps.items():
+        if len(name) >= 3 and (m := re.search(rf"(?<![\w.]){re.escape(name)}(?![\w])", low)):
+            found.setdefault(app, m.start())
+    for alias, target in ALIASES.items():
+        app = apps.get(target.lower())
+        if app is None:
+            continue
+        lead = _LEAD if alias in COMMON_WORDS else ""
+        if m := re.search(rf"(?<![\w.]){lead}{re.escape(alias)}(?![\w])", low):
+            found.setdefault(app, m.start())
+    return next(iter(found)) if len(found) == 1 else None
+
+
 def bring_to_front(app: str) -> bool:
     """Put `app`'s window in front (Drive mode sends real keys only while its
     app is in front). Joins the input of the window now in front for a
