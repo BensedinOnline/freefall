@@ -121,3 +121,19 @@ def test_the_shortcut_starts_the_tray_without_a_console(tmp_path):
     ).stdout.strip()
     exe, args = target.split("|")
     assert exe.lower().endswith("pythonw.exe") and args == "-I -m freefall.cli tray"
+
+
+def test_levels_and_microphones():
+    import array
+
+    from freefall.tray import voice
+
+    assert voice.level(b"") == 0
+    assert voice.level(array.array("h", [0, 100, -16384, 50]).tobytes()) == 0.5
+    mics = voice.microphones()
+    assert all(isinstance(m, str) and "Sound Mapper" not in m for m in mics)
+    assert voice.device_index(None) is None and voice.device_index("") is None
+    if mics:
+        assert voice.device_index(mics[0]) is not None
+        assert voice.device_index(mics[0] + " (a longer name than MME keeps)") is not None
+    assert voice.device_index("no such microphone at all") is None

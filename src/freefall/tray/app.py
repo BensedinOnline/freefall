@@ -35,6 +35,7 @@ def is_own_app(app: str) -> bool:
     name = app.lower()
     return name.startswith("python") or name in {"py", "pyw", "freefall"}
 AUTO_HIDE_MS = 10_000
+QUIET = 0.02  # a recording whose loudest moment stays under this heard no voice
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
@@ -147,6 +148,7 @@ class App:
         self.lines: queue.Queue[tuple[str, str]] = queue.Queue()
         self.task: Task | None = None
         self.recorder = voice.Recorder()
+        self.recorder.device = self.settings.get("microphone") or None
         self.app_in_front: str | None = None
         self.title_in_front = ""
 
@@ -261,20 +263,37 @@ class App:
                 self.hint.config(text=f"The microphone did not start: {exc}")
                 return
             self.mic.config(text="■")
-            self.hint.config(text="Listening… press Enter or ■ when you are done.")
+            self._show_level()
             return
         pcm = self.recorder.stop()
+        peak = self.recorder.peak
         self.mic.config(text="…")
         self.hint.config(text="Turning speech into text…")
 
         def work():
             try:
                 text = voice.transcribe(pcm, self.recorder.rate, self.config)
+                if not text and peak < QUIET:
+                    text = ""
+                    self.events.put(f"voice-quiet:{peak:.3f}")
+                    return
                 self.events.put("voice-text:" + text)
             except RuntimeError as exc:
                 self.events.put("voice-error:" + str(exc))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _mic_name(self) -> str:
+        return self.recorder.device or voice.default_microphone()
+
+    def _show_level(self) -> None:
+        """A live level bar while listening, so a silent mic shows at once."""
+        if not self.recorder.recording:
+            return
+        bars = int(min(1.0, self.recorder.level * 4) * 20)
+        self.hint.config(text=f"Listening on {self._mic_name()}  {'█' * bars}{'·' * (20 - bars)}\n"
+                         "Press Enter or ■ when you are done. Not moving? Pick the mic in the tray menu.")
+        self.root.after(100, self._show_level)
 
     def submit(self) -> None:
         if self.recorder.recording:  # Enter while listening: finish speaking first
@@ -349,6 +368,10 @@ class App:
             ("engine:chatgpt", "   " + ENGINES["chatgpt"], engine == "chatgpt"),
             None,
             ("startup", "Start with Windows", shortcut.starts_with_windows()),
+            None,
+            (None, "Microphone:", False),
+            ("mic:", "   Windows default (" + _short(voice.default_microphone(), 40) + ")", not self.recorder.device),
+            *[("mic:" + name, "   " + name, self.recorder.device == name) for name in self._microphones()],
             ("quit", "Quit Freefall tray", False),
         ]
 
@@ -380,7 +403,7 @@ class App:
 
     def _event(self, event: str) -> None:
         name, app, title = event, None, ""
-        if not event.startswith(("voice-", "hotkey-")) and "|" in event:
+        if not event.startswith(("voice-", "hotkey-", "mic:")) and "|" in event:
             name, app, title = (event.split("|", 2) + ["", ""])[:3]
         if name == "open":
             self.open_box(app=app, title=title)
@@ -394,6 +417,11 @@ class App:
         elif event.startswith("engine:"):
             self.settings["engine"] = event.split(":", 1)[1]
             save_settings(self.data_dir, self.settings)
+        elif event.startswith("mic:"):
+            self.recorder.device = event[4:] or None
+            self.settings["microphone"] = self.recorder.device or ""
+            save_settings(self.data_dir, self.settings)
+            self.tray.notify("Freefall", f"Listening on {self._mic_name()}.")
         elif event == "startup":
             on = not shortcut.starts_with_windows()
             try:
@@ -414,15 +442,27 @@ class App:
                 current = self.entry.get().strip()
                 self.entry.delete(0, "end")
                 self.entry.insert(0, (current + " " + text).strip())
-            self.hint.config(text="" if text else "I heard nothing. Try again, a little closer to the mic.")
+            self.hint.config(text="" if text else f"No words came through from {self._mic_name()}. Try again, "
+                             "or pick the microphone you speak into in the tray menu.")
             if getattr(self, "_submit_after_voice", False):
                 self._submit_after_voice = False
                 if text:
                     self.submit()
+        elif event.startswith("voice-quiet:"):
+            self._submit_after_voice = False
+            self.mic.config(text="🎤")
+            self.hint.config(text=f"I heard nothing: {self._mic_name()} stayed silent. "
+                             "Pick the microphone you speak into in the tray menu (right-click the icon).")
         elif event.startswith("voice-error:"):
             self._submit_after_voice = False
             self.mic.config(text="🎤")
             self.hint.config(text=event.split(":", 1)[1])
+
+    def _microphones(self) -> list[str]:
+        try:
+            return voice.microphones()
+        except Exception:
+            return []
 
     def quit(self) -> None:
         if self.task is not None:

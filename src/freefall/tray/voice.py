@@ -21,11 +21,66 @@ def setup_hint(spec: str) -> str:
     )
 
 
+def microphones() -> list[str]:
+    """Input device names as the Windows sound settings show them. Recording
+    uses the MME device (it converts to 16 kHz itself), whose name Windows
+    cuts at 31 characters, so the full WASAPI name is shown when there is one."""
+    import sounddevice as sd
+
+    apis = sd.query_hostapis()
+    inputs = [(apis[d["hostapi"]]["name"], d["name"]) for d in sd.query_devices() if d["max_input_channels"] > 0]
+    mme = [n for api, n in inputs if api == "MME" and "Sound Mapper" not in n]
+    full = [n for api, n in inputs if api == "Windows WASAPI"]
+    names = []
+    for short in mme:
+        name = next((f for f in full if f.startswith(short)), short)
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def device_index(name: str | None) -> int | None:
+    """The MME input device named `name`, or None for the Windows default.
+    MME cuts names at 31 characters, so a prefix match counts."""
+    if not name:
+        return None
+    import sounddevice as sd
+
+    apis = sd.query_hostapis()
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] > 0 and apis[d["hostapi"]]["name"] == "MME":
+            if d["name"] == name or name.startswith(d["name"]) or d["name"].startswith(name):
+                return i
+    return None
+
+
+def default_microphone() -> str:
+    import sounddevice as sd
+
+    try:
+        return sd.query_devices(kind="input")["name"]
+    except Exception:
+        return "the default microphone"
+
+
+def level(chunk: bytes) -> float:
+    """Peak of 16-bit audio, 0..1."""
+    import array
+
+    a = array.array("h", chunk[: len(chunk) // 2 * 2])
+    return max((abs(x) for x in a), default=0) / 32768
+
+
 class Recorder:
-    """Records 16 kHz mono 16-bit audio between start() and stop()."""
+    """Records 16 kHz mono 16-bit audio between start() and stop().
+    `level` is the loudest moment of the last tenth of a second, 0..1, and
+    `peak` the loudest of the whole recording (for "is the mic hearing me")."""
 
     def __init__(self, rate: int = RATE):
         self.rate = rate
+        self.device: str | None = None  # None: the Windows default input
+        self.level = 0.0
+        self.peak = 0.0
         self._chunks: list[bytes] = []
         self._lock = threading.Lock()
         self._stream = None
@@ -38,14 +93,25 @@ class Recorder:
         import sounddevice as sd  # the voice extra
 
         self._chunks = []
+        self.level = self.peak = 0.0
         limit = self.rate * 2 * MAX_SECONDS
 
         def callback(data, frames, time_info, status):
+            chunk = bytes(data)
+            self.level = level(chunk)
+            self.peak = max(self.peak, self.level)
             with self._lock:
                 if sum(len(c) for c in self._chunks) < limit:
-                    self._chunks.append(bytes(data))
+                    self._chunks.append(chunk)
 
-        self._stream = sd.RawInputStream(samplerate=self.rate, channels=1, dtype="int16", callback=callback)
+        self._stream = sd.RawInputStream(
+            samplerate=self.rate,
+            channels=1,
+            dtype="int16",
+            device=device_index(self.device),
+            blocksize=self.rate // 10,
+            callback=callback,
+        )
         self._stream.start()
 
     def stop(self) -> bytes:
