@@ -1,8 +1,10 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import time
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -17,7 +19,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
@@ -385,6 +387,22 @@ RECOVERY_HINTS = {
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+# A direct line that goes where focus is (Return, Space, typing without #N) right
+# after a line that moved focus waits this long for a report it can trust, rather
+# than ask the user because focus is not known yet. The gate still checks it.
+FOCUS_WAIT_S = 2.5
+
+
+def needs_focus(cmd) -> bool:
+    """A line whose keys land wherever keyboard focus is."""
+    v, a = cmd.verb, cmd.args
+    if a.get("element") is not None:
+        return False
+    if v == "press":
+        return bool(set(a.get("keys") or ()) & FOCUS_KEYS)
+    if v == "hold":
+        return a.get("key") in FOCUS_KEYS
+    return v == "type"
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -679,6 +697,8 @@ class SessionBrain(Brain):
                         # the batch may have opened a dialog.
                         newest = self.ring.newest() or frame
                         self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
+                    if needs_focus(cmd):
+                        await self._await_focus_report()
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
                     last = self.timings[-1].extra
@@ -689,6 +709,21 @@ class SessionBrain(Brain):
                 # back to Listening: never leave the mouse button down.
                 await self._let_go_bounded("direct commands ended")
         return self.confirmed
+
+    async def _await_focus_report(self, timeout: float = FOCUS_WAIT_S, step: float = 0.05) -> bool:
+        """Wait until the client's focus report counts again (client_focus)
+        after a line moved focus. True when it does; False after `timeout`, or
+        when there is nothing to wait for (no client report at all, or none
+        expected). Never skips the gate: the line is assessed afterwards."""
+        s = self.executor.s
+        if getattr(s, "local", False) or not getattr(s, "focus_moved_serial", 0):
+            return self.client_focus() is not None
+        deadline = time.monotonic() + timeout
+        while self.client_focus() is None:
+            if time.monotonic() >= deadline or self.interrupted.is_set():
+                return False
+            await asyncio.sleep(step)
+        return True
 
     async def _release_after_stalled_move(self):
         """The move back stalled: send `release mouse` without waiting for
