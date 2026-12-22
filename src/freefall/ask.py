@@ -191,6 +191,7 @@ class Progress:
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") == "text" and (block.get("text") or "").strip():
+                    self.last_text = block["text"].strip()
                     self.write(f"claude: {_short(block['text'], 400)}")
                 elif block.get("type") == "tool_use":
                     name = str(block.get("name") or "").removeprefix(TOOLS_PREFIX)
@@ -300,7 +301,7 @@ def ask(
         say(f"Claude Code ended without a result (exit {proc.returncode})")
         return 1
     final = str(r.get("result") or "").strip()
-    if final:
+    if final and final != getattr(progress, "last_text", ""):  # the last message is usually the result
         say(f"\n{final}")
     seconds = (r.get("duration_ms") or 0) / 1000
     say(f"({r.get('num_turns', '?')} turns, {seconds:.0f} s)")

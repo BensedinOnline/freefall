@@ -130,3 +130,23 @@ def test_ask_without_a_cli_says_how_to_install(monkeypatch):
 def test_open_app_takes_a_bare_program_name_only(name):
     with pytest.raises(ValueError):
         apps.open_app(name)
+
+
+def test_the_result_is_not_printed_twice(tmp_path, monkeypatch):
+    fake = tmp_path / "fake_claude.py"
+    fake.write_text(
+        "import json\n"
+        "say = lambda e: print(json.dumps(e), flush=True)\n"
+        "say({'type': 'system', 'subtype': 'init', 'tools': ['mcp__freefall__freefall_apps'],"
+        " 'mcp_servers': [{'name': 'freefall', 'status': 'connected'}]})\n"
+        "say({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Added the line.'}]}})\n"
+        "say({'type': 'result', 'is_error': False, 'result': 'Added the line.', 'num_turns': 2, 'duration_ms': 1000})\n"
+    )
+    monkeypatch.setattr(ask, "argv", lambda claude, model=None, python=None: [sys.executable, str(fake)])
+
+    class Cfg:
+        data_dir = str(tmp_path / "data")
+
+    out = io.StringIO()
+    assert ask.ask("x", config=Cfg(), out=out, claude="unused") == 0
+    assert out.getvalue().count("Added the line.") == 1

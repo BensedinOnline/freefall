@@ -54,6 +54,31 @@ Freefall never reads Claude Code's credentials and sends no model request
 through your Claude plan itself. Claude Code runs as itself, the way it does
 when you ask it in a chat.
 
+## The tray: a hotkey and a box
+
+```powershell
+freefall tray
+```
+
+A Freefall icon sits in the tray. **Ctrl+Alt+Space** (or a click on the icon)
+opens a box: type a task and press Enter. **Ctrl+Alt+V** opens it and starts
+listening; press Enter when you are done speaking. A small window shows the
+progress, with Stop.
+
+- The box notes the app you were in when you pressed the hotkey; "Only ... in
+  <app>" (on by default) keeps the task to that app. With the ChatGPT engine,
+  only that app's windows are shared with the planner.
+- Right-click the icon to pick who does the task (Claude Code or your ChatGPT
+  plan), to stop a task or to quit. The choice is kept in `~\.freefall\tray.json`;
+  `--hotkey` picks another hotkey.
+- Voice uses the speech-to-text Freefall is set up with (`stt` in
+  `~\.config\freefall\config.toml` or `FREEFALL_STT`). To keep your voice on
+  this PC: `uv pip install -e .[local-stt]`, then
+  `freefall speech-model install parakeet:v3` and `stt = "parakeet:v3"`.
+
+`freefall ask --engine chatgpt --app Notepad "..."` does the same as the
+ChatGPT engine from a terminal.
+
 ## Freefall's own planner on your ChatGPT plan: `chatgpt:`
 
 `--provider chatgpt:` plans through your own Codex CLI and works on Windows
@@ -63,6 +88,6 @@ too:
 2. Run `codex login` and choose Sign in with ChatGPT.
 
 Freefall runs the real `codex.exe`, the native file npm ships inside its
-package, not the `codex.cmd` wrapper. It trusts it only under your profile or
+package (`node_modules\@openai\codex-win32-x64\vendor\...\bin`), not the `codex.cmd` wrapper. It trusts it only under your profile or
 Program Files, gives it a trimmed environment (no API keys) and locks it down
 (no shell, MCP servers or web).

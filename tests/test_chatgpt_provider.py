@@ -895,7 +895,8 @@ def test_windows_finds_codex_exe_in_a_protected_folder_only(tmp_path, monkeypatc
     the one npm ships inside its package; a .cmd wrapper or a folder other users
     may write to is not."""
     home, shared = tmp_path / "home", tmp_path / "shared"
-    npm_exe = home / "AppData/Roaming/npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe"
+    npm_exe = (home / "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64"
+               / "vendor/x86_64-pc-windows-msvc/bin/codex.exe")
     for exe in (npm_exe, shared / "codex.exe"):
         exe.parent.mkdir(parents=True)
         exe.write_bytes(b"MZ")

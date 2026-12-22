@@ -211,9 +211,12 @@ def _windows_npm_codex(home: Path) -> list[str]:
     ]
     found = []
     for base in bases:
+        platform_pkg = os.path.join(base, "node_modules", "@openai", "codex-win32-*")
         for pattern in (
+            os.path.join(base, "vendor", "*", "bin", "codex.exe"),
             os.path.join(base, "vendor", "*", "codex", "codex.exe"),
-            os.path.join(base, "node_modules", "@openai", "codex-win32-*", "vendor", "*", "codex", "codex.exe"),
+            os.path.join(platform_pkg, "vendor", "*", "bin", "codex.exe"),
+            os.path.join(platform_pkg, "vendor", "*", "codex", "codex.exe"),
         ):
             found += [os.path.dirname(x) for x in sorted(glob(pattern), reverse=True)]
     return found

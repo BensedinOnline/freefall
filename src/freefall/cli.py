@@ -1583,7 +1583,25 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("task", nargs="+", help='what to do, e.g. "open Notepad and write a shopping list"')
     ask.add_argument("--model", help="Claude Code model: an alias (sonnet, opus, fable, haiku) or a full name")
     ask.add_argument("--minutes", type=float, default=15.0, help="stop after this long (default 15)")
+    ask.add_argument(
+        "--engine",
+        choices=("claude", "chatgpt"),
+        default="claude",
+        help="claude: your Claude Code drives Freefall (default); chatgpt: Freefall's own planner on your "
+        "ChatGPT plan through the Codex CLI, in Drive mode (Windows)",
+    )
+    ask.add_argument("--provider", help="with --engine chatgpt: the planner (default chatgpt:)")
+    ask.add_argument(
+        "--app",
+        help="with --engine chatgpt: share and act in this app's windows only (its executable name, e.g. Notepad); without it the whole screen is shared with the planner",
+    )
     ask.set_defaults(func=cmd_ask)
+    tray = sub.add_parser(
+        "tray", help="Windows: a tray icon and hotkey that open a box to type or say a task (freefall ask)"
+    )
+    tray.add_argument("--hotkey", help="global hotkey (default ctrl+alt+space)")
+    tray.add_argument("--engine", choices=("claude", "chatgpt"), help="who does the tasks (remembered)")
+    tray.set_defaults(func=cmd_tray)
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # freefall update check|download (design: src/freefall/update.py)
@@ -1939,7 +1957,21 @@ def cmd_mcp(args):
 def cmd_ask(args):
     from .ask import ask
 
-    return ask(" ".join(args.task), config=load_config(), model=args.model, minutes=args.minutes)
+    task = " ".join(args.task)
+    if args.engine == "chatgpt":
+        from .planner_run import run
+
+        return run(task, provider=args.provider or "chatgpt:", minutes=args.minutes, app=args.app)
+    return ask(task, config=load_config(), model=args.model, minutes=args.minutes)
+
+
+def cmd_tray(args):
+    if sys.platform != "win32":
+        print("freefall tray runs on Windows only", file=sys.stderr)
+        return 2
+    from .tray.app import main as tray_main
+
+    return tray_main(hotkey=args.hotkey, engine=args.engine)
 
 
 def main(argv: list[str] | None = None) -> int:
