@@ -24,8 +24,8 @@ from pathlib import Path
 from tkinter import ttk
 
 from ..config import load_config
-from . import voice
-from .win import Tray
+from . import shortcut, voice
+from .win import Tray, first_instance, open_running
 
 DEFAULT_HOTKEY = "ctrl+alt+space"
 DEFAULT_VOICE_HOTKEY = "ctrl+alt+v"
@@ -34,6 +34,7 @@ def is_own_app(app: str) -> bool:
     """The task box itself (python.exe, python3.13.exe, pythonw.exe, freefall.exe)."""
     name = app.lower()
     return name.startswith("python") or name in {"py", "pyw", "freefall"}
+AUTO_HIDE_MS = 10_000
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
@@ -154,9 +155,10 @@ class App:
         self.root.title("Freefall")
         self._build_box()
         self._build_progress()
+        self.icon_path = make_icon(self.data_dir)
         self.tray = Tray(
             tip="Freefall: " + self.settings["hotkey"].title() + " to ask",
-            icon_path=make_icon(self.data_dir),
+            icon_path=self.icon_path,
             hotkeys={"open": self.settings["hotkey"], "voice": self.settings["voice_hotkey"]},
             menu=self._menu,
             on_event=self.events.put,
@@ -308,6 +310,17 @@ class App:
             self._append("Stopping…")
             self.task.stop()
 
+    def _auto_hide(self, task) -> None:
+        """Hide the progress window after a task finished, unless another
+        task started or the pointer is over it (the user is reading it)."""
+        if task is not self.task:
+            return
+        x, y = self.progress.winfo_pointerxy()
+        if self.progress.winfo_containing(x, y) is not None:
+            self.root.after(AUTO_HIDE_MS // 2, lambda: self._auto_hide(task))
+            return
+        self.progress.withdraw()
+
     def _set_log(self, text: str) -> None:
         self.log.config(state="normal")
         self.log.delete("1.0", "end")
@@ -335,6 +348,7 @@ class App:
             ("engine:claude", "   " + ENGINES["claude"], engine == "claude"),
             ("engine:chatgpt", "   " + ENGINES["chatgpt"], engine == "chatgpt"),
             None,
+            ("startup", "Start with Windows", shortcut.starts_with_windows()),
             ("quit", "Quit Freefall tray", False),
         ]
 
@@ -357,6 +371,9 @@ class App:
                     self.stop_button.state(["disabled"])
                     last = self.log.get("end-2l", "end-1c").strip()
                     self.tray.notify("Freefall: done" if ok else "Freefall: did not finish", last or "")
+                    if ok:  # a finished task gets out of the way; a failed one stays to be read
+                        task = self.task
+                        self.root.after(AUTO_HIDE_MS, lambda: self._auto_hide(task))
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
@@ -377,6 +394,13 @@ class App:
         elif event.startswith("engine:"):
             self.settings["engine"] = event.split(":", 1)[1]
             save_settings(self.data_dir, self.settings)
+        elif event == "startup":
+            on = not shortcut.starts_with_windows()
+            try:
+                shortcut.set_start_with_windows(on, self.icon_path)
+                self.tray.notify("Freefall", "Starts with Windows." if on else "No longer starts with Windows.")
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.tray.notify("Freefall", f"Could not change it: {exc}")
         elif event == "quit":
             self.quit()
         elif event.startswith("hotkey-taken:"):
@@ -408,6 +432,7 @@ class App:
 
     def run(self) -> int:
         self.tray.start()
+        threading.Thread(target=voice.warm_up, args=(self.config,), daemon=True).start()
         self.tray.notify("Freefall is in the tray", f"{self.settings['hotkey'].title()} to ask, "
                          f"{self.settings['voice_hotkey'].title()} to speak.")
         self.root.after(100, self._poll)
@@ -419,4 +444,10 @@ class App:
 
 
 def main(hotkey: str | None = None, engine: str | None = None) -> int:
+    if not first_instance():
+        # A tray is already running: open its box instead of starting another.
+        if open_running():
+            return 0
+        print("Freefall tray is already running.", file=sys.stderr)
+        return 1
     return App(hotkey=hotkey, engine=engine).run()

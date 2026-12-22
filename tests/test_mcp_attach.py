@@ -39,5 +39,14 @@ def test_reason_prefers_error_lines():
     a = Attachment("Notepad", "background")
     for line in ("client: session s_1", "client: error: drive mode: you did not allow it", "client: bye"):
         a.lines.append(line)
-    assert a.reason() == "client: error: drive mode: you did not allow it"
+    assert a.reason() == "drive mode: you did not allow it"  # the client's own sentence, without the prefix
     a.stop()  # nothing started: a no-op
+
+
+def test_reason_leads_with_the_clients_sentence_not_the_window_list():
+    a = Attachment("Notepad", "background")
+    a.lines.append('client: error: no visible window of an app named "Notepad"; start it first. '
+                   "Windows considered (titles can name your files; edit them before sharing this):")
+    for n in range(20):
+        a.lines.append(f'client:   "window {n}" app.exe (pid {n}): zero size')
+    assert a.reason() == 'no visible window of an app named "Notepad"; start it first.'

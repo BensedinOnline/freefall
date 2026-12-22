@@ -88,6 +88,13 @@ class Attachment:
     def start(self, timeout: float = 90.0) -> None:
         """Start the brain, then the client; wait until the client stays
         (the user may be answering the consent dialogs meanwhile)."""
+        if sys.platform == "win32":
+            from .apps import restore_minimized
+
+            try:
+                restore_minimized(self.app)  # Freefall sees and acts only in windows on screen
+            except (OSError, ValueError):
+                pass
         token = secrets.token_hex(32)
         env = dict(os.environ)
         env.pop("FREEFALL_OWNER_TOKEN", None)
@@ -165,6 +172,12 @@ class Attachment:
 
     def reason(self) -> str:
         """The last lines that say why something ended (errors first)."""
+        # The client's own "error:" line says it in one sentence; the window
+        # list it prints after it only explains it.
+        stated = [line for line in self.lines if line.startswith("client: error:")]
+        if stated:
+            first = stated[-1].removeprefix("client: error: ")
+            return first.split(" Windows considered")[0]
         recent = list(self.lines)[-12:]
         errors = [line for line in recent if "error" in line.lower() or "refused" in line.lower()]
         return " | ".join(errors[-3:] or recent[-4:]) or "no output"
@@ -180,9 +193,16 @@ class Attachment:
 
     # -- stop ------------------------------------------------------------
 
-    def stop(self) -> None:
+    def stop(self, ended: bool = False) -> None:
         """Stop the brain; the client then ends its session and lets go of
-        held input. Kill whatever is still running after a few seconds."""
+        held input. `ended`: the brain was already asked to close the session
+        (control op "end"), so give the client a moment to exit on its own
+        first. Kill whatever is still running after a few seconds."""
+        if ended and self.client is not None:
+            try:
+                self.client.wait(3.0)
+            except subprocess.TimeoutExpired:
+                pass
         for proc, wait in ((self.brain, 3.0), (self.client, 3.0)):
             if proc is None or proc.poll() is not None:
                 continue

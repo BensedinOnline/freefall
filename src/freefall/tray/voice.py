@@ -60,15 +60,43 @@ class Recorder:
             return b"".join(self._chunks)
 
 
+_cache: dict[str, object] = {}
+_cache_lock = threading.Lock()
+
+
+def _stt(config):
+    """One speech-to-text per spec for the tray's lifetime, so an on-device
+    model loads once."""
+    from ..audio.stt import make_stt
+
+    with _cache_lock:
+        if config.stt not in _cache:
+            _cache[config.stt] = make_stt(config.stt, config)
+        return _cache[config.stt]
+
+
+def warm_up(config) -> None:
+    """Load an on-device model in the background at start, so the first
+    recording is not slowed down by loading it. Hosted ones need nothing."""
+    from ..audio.local_speech import is_local
+
+    if not is_local(config.stt):
+        return
+    try:
+        asyncio.run(_stt(config).transcribe(b"\x00\x00" * RATE, RATE))
+    except Exception:
+        pass  # transcribe() reports the problem when the user speaks
+
+
 def transcribe(pcm: bytes, rate: int, config) -> str:
     """Text for the audio. Raises RuntimeError with a hint when speech-to-text
     is not set up."""
-    from ..audio.stt import make_stt, missing_key
+    from ..audio.stt import missing_key
 
     if len(pcm) < rate * 2 // 4:  # under a quarter second
         return ""
     try:
-        stt = make_stt(config.stt, config)
+        stt = _stt(config)
     except Exception as exc:
         raise RuntimeError(f"{setup_hint(config.stt)} ({exc})") from exc
     if missing_key(stt):

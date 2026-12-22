@@ -486,7 +486,13 @@ fn stay<T: Transport>(
             return Ok(());
         }
         let before = c.results.len();
-        c.pump(Duration::from_millis(50))?;
+        if let Err(e) = c.pump(Duration::from_millis(50)) {
+            if crate::session::is_detached(&e) {
+                output("detached: the agent ended the session".into());
+                return Ok(());
+            }
+            return Err(e);
+        }
         for r in &c.results[results..] {
             output(format!(
                 "{} ok={} {}",
@@ -814,6 +820,14 @@ mod tests {
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_detach_is_a_normal_end_and_other_closes_stay_errors() {
+        use crate::session::is_detached;
+        assert!(is_detached("brain closed the session: detached"));
+        assert!(!is_detached("brain closed the session"));
+        assert!(!is_detached("brain closed the session: shutting down"));
     }
 
     #[test]

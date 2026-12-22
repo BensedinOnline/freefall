@@ -143,6 +143,30 @@ def foreground_app() -> str | None:
         kernel32.CloseHandle(h)
 
 
+CLASS_NAME = "FreefallTray"
+ERROR_ALREADY_EXISTS = 183
+kernel32.CreateMutexW.argtypes = [w.LPVOID, w.BOOL, w.LPCWSTR]
+kernel32.CreateMutexW.restype = w.HANDLE
+user32.FindWindowW.argtypes = [w.LPCWSTR, w.LPCWSTR]
+user32.FindWindowW.restype = w.HWND
+_instance_lock = None
+
+
+def first_instance(name: str = "Local\\FreefallTray") -> bool:
+    """True for the first tray of this user session; a later one should hand
+    over to it (`open_running`) and exit, so two trays never fight over the
+    hotkeys."""
+    global _instance_lock
+    _instance_lock = kernel32.CreateMutexW(None, False, name)
+    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+
+
+def open_running() -> bool:
+    """Ask the running tray to open its task box (as a click on its icon)."""
+    hwnd = user32.FindWindowW(CLASS_NAME, None)
+    return bool(hwnd) and bool(user32.PostMessageW(hwnd, WM_TRAY, 0, WM_LBUTTONUP))
+
+
 def parse_hotkey(text: str) -> tuple[int, int]:
     """'ctrl+alt+space' -> (modifiers, virtual key). Raises ValueError."""
     parts = [p.strip().lower() for p in text.replace("-", "+").split("+") if p.strip()]
@@ -228,7 +252,7 @@ class Tray:
         cls = WNDCLASSW()
         cls.lpfnWndProc = self._proc
         cls.hInstance = hinst
-        cls.lpszClassName = f"FreefallTray{id(self)}"
+        cls.lpszClassName = CLASS_NAME
         user32.RegisterClassW(ctypes.byref(cls))
         self.hwnd = user32.CreateWindowExW(0, cls.lpszClassName, "Freefall", 0, 0, 0, 0, 0, None, None, hinst, None)
         self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")

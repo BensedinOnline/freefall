@@ -1,14 +1,18 @@
 # Freefall on Windows: the enhanced build
 
 This fork adds a session that stays open, tools for agents, dialogs and Drive
-mode to the Windows client. Build and install the client with:
+mode to the Windows client, a tray with a hotkey and voice, and two ways to
+hand over a task (your Claude Code, or your ChatGPT plan). Install it all with:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install-enhanced.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install-enhanced.ps1 -Tray -StartWithWindows -McpForClaude
 ```
 
-It goes to `~\freefall-enhanced\bin\freefall-windows.exe`, where
-`freefall_attach` looks for it (or set `FREEFALL_WINDOWS_CLIENT`).
+- The client goes to `~\freefall-enhanced\bin\freefall-windows.exe`, where
+  `freefall_attach` looks for it (or set `FREEFALL_WINDOWS_CLIENT`).
+- `-Tray` adds a Freefall entry to the Start menu; `-StartWithWindows` also
+  starts the tray when you sign in (or use the tray menu's "Start with
+  Windows"); `-McpForClaude` registers the MCP server for Claude Code.
 
 ## Let an agent drive Freefall (MCP)
 
@@ -23,6 +27,10 @@ The tools:
 | `freefall_observe` | Screenshot plus the app's `#N role "name" @x,y` elements |
 | `freefall_act(lines)` | Run command lines through the safety gate |
 | `freefall_status` / `freefall_detach` | Show or end the attachment |
+
+Attaching restores the app's window if it is minimized (without taking the
+focus): Freefall sees and acts only in windows on screen. Detaching closes the
+session the normal way, so the client lets go of any held key.
 
 Modes: `background` acts inside the app without the mouse; `drive` uses the real
 mouse and keyboard in that app's windows (shortcuts, focus, typing anywhere)
@@ -68,6 +76,9 @@ progress, with Stop.
 - The box notes the app you were in when you pressed the hotkey; "Only ... in
   <app>" (on by default) keeps the task to that app. With the ChatGPT engine,
   only that app's windows are shared with the planner.
+- A finished task's window hides itself after 10 seconds (not while the
+  pointer is over it); a failed one stays. Starting the tray again opens the
+  running tray's box instead of a second tray.
 - Right-click the icon to pick who does the task (Claude Code or your ChatGPT
   plan), to stop a task or to quit. The choice is kept in `~\.freefall\tray.json`;
   `--hotkey` picks another hotkey.

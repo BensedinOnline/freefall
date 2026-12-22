@@ -87,3 +87,37 @@ def test_the_task_box_itself_is_not_the_app_to_work_in():
 
     assert is_own_app("python3.13") and is_own_app("pythonw") and is_own_app("freefall")
     assert not is_own_app("Notepad") and not is_own_app("claude")
+
+
+def test_only_the_first_tray_runs():
+    import uuid
+
+    from freefall.tray.win import first_instance
+
+    name = f"Local\\FreefallTrayTest-{uuid.uuid4().hex}"
+    assert first_instance(name) is True
+    assert first_instance(name) is False  # a second tray hands over to the first
+
+
+def test_warming_up_a_hosted_speech_to_text_does_nothing():
+    from freefall.tray import voice
+
+    class Cfg:
+        stt = "openai:gpt-4o-mini-transcribe"
+
+    voice.warm_up(Cfg())  # no key, no network, no error
+
+
+def test_the_shortcut_starts_the_tray_without_a_console(tmp_path):
+    import subprocess
+
+    from freefall.tray import shortcut
+
+    path = shortcut.create(tmp_path, None)
+    target = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{path}'); $s.TargetPath + '|' + $s.Arguments"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    exe, args = target.split("|")
+    assert exe.lower().endswith("pythonw.exe") and args == "-I -m freefall.cli tray"

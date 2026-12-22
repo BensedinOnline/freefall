@@ -80,6 +80,17 @@ GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_c
 
 
 @pytest.fixture(autouse=True)
+def _no_user_config_file(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Tests never read the developer's ~/.config/freefall/config.toml: a
+    setting there (stt = "parakeet:v3", a provider) would change what a test
+    sees. Tests that need a user config set CONFIG_PATHS themselves."""
+    from freefall import config
+
+    absent = tmp_path_factory.mktemp("user-config") / "config.toml"
+    monkeypatch.setattr(config, "CONFIG_PATHS", [absent, config.CWD_CONFIG])
+
+
+@pytest.fixture(autouse=True)
 def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
     """Push to talk falls back to a speech model downloaded on this computer:
     tests never see the real models folder, or a developer's downloaded model

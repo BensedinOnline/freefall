@@ -1764,6 +1764,14 @@ class Session:
                     table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.5)
                     out["elements"] = table.lines() if table else []
                 return out
+            case "end":
+                # The MCP agent detaches: close the app's session the normal
+                # way, so the client lets go of held input and exits cleanly
+                # (killing the brain resets the socket instead).
+                if self.ws is None:
+                    return {"ended": False}
+                asyncio.get_running_loop().call_later(0.05, lambda: asyncio.ensure_future(self.ws.close(1000, "detached")))
+                return {"ended": True}
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":

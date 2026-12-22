@@ -1601,6 +1601,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tray.add_argument("--hotkey", help="global hotkey (default ctrl+alt+space)")
     tray.add_argument("--engine", choices=("claude", "chatgpt"), help="who does the tasks (remembered)")
+    tray.add_argument(
+        "--shortcuts",
+        nargs="?",
+        const="menu",
+        choices=("menu", "startup"),
+        help="create the Start menu shortcut (startup: also start with Windows) and exit",
+    )
     tray.set_defaults(func=cmd_tray)
     from .update import add_parser as add_update_parser
 
@@ -1971,6 +1978,16 @@ def cmd_tray(args):
         return 2
     from .tray.app import main as tray_main
 
+    if args.shortcuts:
+        from .tray import shortcut
+        from .tray.app import make_icon
+
+        icon = make_icon(load_config().data_dir)
+        print(f"Start menu: {shortcut.create(shortcut.programs_dir(), icon)}")
+        if args.shortcuts == "startup":
+            shortcut.set_start_with_windows(True, icon)
+            print(f"Starts with Windows: {shortcut.startup_dir() / shortcut.NAME}")
+        return 0
     return tray_main(hotkey=args.hotkey, engine=args.engine)
 
 

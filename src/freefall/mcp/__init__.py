@@ -80,11 +80,19 @@ class Bridge:
         return a.status()
 
     async def detach(self):
-        a, self.attached = self.attached, None
-        if a is not None:
-            await asyncio.to_thread(a.stop)
-            return a.status()
-        return None
+        a = self.attached
+        if a is None:
+            return None
+        ended = False
+        if a.alive():
+            try:  # close the app's session the normal way, then stop the brain
+                async with asyncio.timeout(5):
+                    ended = bool((await self.call("end")).get("ended"))
+            except Exception:
+                pass
+        self.attached = None
+        await asyncio.to_thread(a.stop, ended)
+        return a.status()
 
     def port(self):
         if self.attached is not None:

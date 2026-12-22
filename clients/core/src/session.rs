@@ -65,6 +65,16 @@ pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain s
      so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
      then start Freefall again";
 
+/// The brain's close reason when the agent that attached this client
+/// detaches (control op "end" in server/session.py): a normal end of a
+/// `--stay` session, not an error.
+pub const DETACHED_REASON: &str = "detached";
+
+/// True for the error a session gets when the agent detached.
+pub fn is_detached(error: &str) -> bool {
+    error == closed(Some(DETACHED_REASON.into()))
+}
+
 fn closed(reason: Option<String>) -> String {
     match reason {
         Some(r) => format!("brain closed the session: {r}"),

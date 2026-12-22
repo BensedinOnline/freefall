@@ -24,7 +24,36 @@ _SKIP = {"applicationframehost", "textinputhost", "shellexperiencehost", "search
 def running() -> list[dict]:
     """Apps with a visible, titled top-level window: {app, title} with `app`
     the executable name without .exe (what freefall_attach takes), one entry
-    per window, at most MAX_WINDOWS."""
+    per window, at most MAX_WINDOWS; "minimized": true for a minimized one."""
+    out = []
+    for _, app, title, minimized in _windows():
+        entry = {"app": app, "title": title}
+        if minimized:
+            entry["minimized"] = True
+        out.append(entry)
+    return out
+
+
+def restore_minimized(app: str) -> int:
+    """When every window of `app` is minimized, restore them without taking
+    the focus (Freefall acts only in windows it can see). Returns how many
+    were restored; 0 when one is already showing or the app has none."""
+    import ctypes
+
+    wins = [(hwnd, minimized) for hwnd, name, _, minimized in _windows() if name.lower() == app.lower()]
+    if not wins or not all(minimized for _, minimized in wins):
+        return 0
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    sw_shownoactivate = 4
+    for hwnd, _ in wins:
+        user32.ShowWindow(hwnd, sw_shownoactivate)
+    return len(wins)
+
+
+def _windows() -> list[tuple[int, str, str, bool]]:
+    """(hwnd, app, title, minimized) for each visible, titled, unowned
+    top-level window, at most MAX_WINDOWS."""
     if sys.platform != "win32":
         raise ValueError("listing apps works on Windows only")
     import ctypes
@@ -38,6 +67,7 @@ def running() -> list[dict]:
     user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
     user32.GetWindow.restype = wintypes.HWND
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsIconic.argtypes = [wintypes.HWND]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.QueryFullProcessImageNameW.argtypes = [
@@ -64,7 +94,7 @@ def running() -> list[dict]:
         finally:
             kernel32.CloseHandle(h)
 
-    out: list[dict] = []
+    out: list[tuple[int, str, str, bool]] = []
     proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     @proc
@@ -83,7 +113,7 @@ def running() -> list[dict]:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         app = exe_of(pid.value)
         if app and app.lower() not in _SKIP and buf.value.strip() not in ("Program Manager",):
-            out.append({"app": app, "title": buf.value[:MAX_TITLE]})
+            out.append((hwnd, app, buf.value[:MAX_TITLE], bool(user32.IsIconic(hwnd))))
         return True
 
     user32.EnumWindows(visit, 0)
