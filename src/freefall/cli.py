@@ -1962,6 +1962,13 @@ def cmd_mcp(args):
 
 
 def cmd_ask(args):
+    # Progress quotes what apps show (any language): a console or pipe in a
+    # code page that lacks a character gets a stand-in, never a crash.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     from .ask import ask
 
     task = " ".join(args.task)

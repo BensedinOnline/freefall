@@ -23,7 +23,7 @@ def test_a_task_runs_freefall_ask_scoped_to_the_app_in_front():
     from freefall.tray.app import task_argv
 
     a = task_argv("write -h in it", "chatgpt", "Notepad")
-    assert a[0] == sys.executable and a[1:5] == ["-I", "-m", "freefall.cli", "ask"]
+    assert a[0] == sys.executable and a[1:7] == ["-I", "-X", "utf8", "-m", "freefall.cli", "ask"]
     assert a[a.index("--engine") + 1] == "chatgpt" and a[a.index("--app") + 1] == "Notepad"
     assert a[-2:] == ["--", "write -h in it"]  # a task that starts like an option stays the task
     c = task_argv("add a line", "claude", "Notepad")
@@ -137,3 +137,13 @@ def test_levels_and_microphones():
         assert voice.device_index(mics[0]) is not None
         assert voice.device_index(mics[0] + " (a longer name than MME keeps)") is not None
     assert voice.device_index("no such microphone at all") is None
+
+
+def test_a_task_prints_any_language_through_the_pipe():
+    """The tray reads `freefall ask` through a pipe: text in any language
+    (here Slovenian) must come through, not crash on the ANSI code page."""
+    import subprocess
+
+    text = "Novice: \u010crni vrh, \u017ei\u010dni \u0161port"
+    out = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", f"print({text!r})"], capture_output=True)
+    assert out.returncode == 0 and out.stdout.decode("utf-8").strip() == text

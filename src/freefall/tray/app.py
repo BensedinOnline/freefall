@@ -62,7 +62,9 @@ def task_argv(task: str, engine: str, app: str | None = None) -> list[str]:
     """The command that does one task: `freefall ask` in this Python. With
     `app`, the planner sees and acts in that app's windows only (chatgpt), or
     Claude Code is told which app to work in (claude)."""
-    argv = [sys.executable, "-I", "-m", "freefall.cli", "ask", "--engine", engine]
+    # -X utf8: -I ignores PYTHONIOENCODING, and the output pipe would be the
+    # ANSI code page, which cannot hold every character an app shows.
+    argv = [sys.executable, "-I", "-X", "utf8", "-m", "freefall.cli", "ask", "--engine", engine]
     if app and engine == "chatgpt":
         argv += ["--app", app]
     elif app:
