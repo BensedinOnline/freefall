@@ -1181,6 +1181,23 @@ class Session:
             return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
         return "held: waiting for a fresh frame after the app resumed sending the screen"
 
+    def _frame_screen(self, frame) -> list[float] | None:
+        """Where a frame sits on the screen, [x, y, w, h] in global pixels: the
+        region a Private-mode frame shows, else its display. None when unknown.
+        Lets an overlay mark the element an act line is about to use."""
+        region = frame.meta.get("region")
+        if isinstance(region, (list, tuple)) and len(region) == 4 and all(isinstance(v, (int, float)) for v in region):
+            return [float(v) for v in region]
+        d = self.displays.get(frame.meta.get("display"))
+        if not isinstance(d, dict):
+            return None
+        try:
+            scale = float(d.get("scale") or 1.0)
+            ox, oy = (float(v) for v in d["origin"])
+            return [ox * scale, oy * scale, float(d["width_pt"]) * scale, float(d["height_pt"]) * scale]
+        except (KeyError, TypeError, ValueError):
+            return None
+
     async def fresh(self, *, allow_held=False):
         while True:
             if self.frames_held is not None:
@@ -1757,6 +1774,8 @@ class Session:
                     target_app=self.target_app,
                     tasks=await self.call("tasks"),
                 )
+                if (screen := self._frame_screen(f)) is not None:
+                    out["screen"] = screen
                 if self.target_app and not self.local:
                     # The bound app's accessibility elements for this frame, as a
                     # planner turn lists them: act on them with `press #N`,

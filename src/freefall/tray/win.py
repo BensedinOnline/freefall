@@ -108,6 +108,23 @@ SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"
 user32.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
 
 
+last_foreground = 0  # the window in front when a hotkey was pressed (give_focus_back)
+
+
+def give_focus_back(hwnd: int | None = None) -> bool:
+    """Put the window the user was in (before the bar) back in front, and let
+    any process take the foreground after it (Freefall's Drive mode needs its
+    app in front). Allowed because the bar is in front when it is called."""
+    hwnd = hwnd or last_foreground
+    try:
+        user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        if hwnd and user32.IsWindow(hwnd):
+            return bool(user32.SetForegroundWindow(hwnd))
+    except OSError:
+        pass
+    return False
+
+
 def foreground_title() -> str:
     """The title of the window in front (for showing which window is meant)."""
     hwnd = user32.GetForegroundWindow()
@@ -301,6 +318,8 @@ class Tray:
             if msg == WM_HOTKEY and wparam in self._ids:
                 # The app in front when the hotkey was pressed: "open|Notepad|test.txt - Notepad".
                 app = foreground_app()
+                global last_foreground
+                last_foreground = user32.GetForegroundWindow() if app else 0
                 self.on_event(f"{self._ids[wparam]}|{app or ''}|{foreground_title() if app else ''}")
                 return 0
             if msg == WM_TRAY:

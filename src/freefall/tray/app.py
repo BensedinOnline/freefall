@@ -1,12 +1,13 @@
 """`freefall tray`: a tray icon and hotkeys that open a box to type or say a task.
 
-- Ctrl+Alt+Space (or a click on the tray icon) opens the task box; type the
-  task and press Enter. Ctrl+Alt+V opens it and starts listening at once;
-  press Enter (or the mic button) when you are done speaking.
+- Ctrl+Alt+Space (or a click on the tray icon) opens the Freefall bar; type
+  the task and press Enter. Ctrl+Alt+V opens it and listens: speak, and it
+  ends by itself after a pause and sends the words a moment later (a key
+  first lets you edit them). Saying "stop" during that task stops it.
 - The task goes to `freefall ask`: your Claude Code drives Freefall (engine
   "claude"), or Freefall's own planner runs on your ChatGPT plan through the
   Codex CLI (engine "chatgpt"). Pick the engine in the tray menu.
-- A small window shows the progress; Stop ends the task. Freefall's own
+- The bar shows each step and then the answer; ■ stops the task. Freefall's own
   dialogs (sharing the screen, Drive, confirmations) still ask you, and Esc
   twice stops Freefall at once.
 """
@@ -21,20 +22,24 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
 
 from ..config import load_config
-from . import shortcut, voice
-from .win import Tray, first_instance, open_running
+from . import shortcut, steps, voice
+from .bar import Bar
+from .win import Tray, first_instance, give_focus_back, open_running
 
 DEFAULT_HOTKEY = "ctrl+alt+space"
 DEFAULT_VOICE_HOTKEY = "ctrl+alt+v"
 ENGINES = {"claude": "Claude Code", "chatgpt": "ChatGPT plan (Codex)"}
+MODELS = [("", "Default (your Claude Code setting)"), ("sonnet", "Sonnet: faster"), ("haiku", "Haiku: fastest")]
 def is_own_app(app: str) -> bool:
     """The task box itself (python.exe, python3.13.exe, pythonw.exe, freefall.exe)."""
     name = app.lower()
     return name.startswith("python") or name in {"py", "pyw", "freefall"}
 AUTO_HIDE_MS = 10_000
+UPDATE_EVERY_S = 24 * 3600
+AUTO_SEND_MS = 1500  # after speaking, the words are sent this long later unless a key is pressed
+IDLE_CLOSE_S = 15 * 60  # the warm Claude Code session closes after this long without a task
 QUIET = 0.02  # a recording whose loudest moment stays under this heard no voice
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
@@ -93,6 +98,28 @@ def _short(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+def drive_file() -> Path:
+    """Where the Windows client keeps the apps Drive mode may use without
+    asking (popup.rs DriveMemory): beside its screen consent."""
+    return Path(os.environ.get("USERPROFILE") or Path.home()) / ".freefall" / "drive-allowed.txt"
+
+
+def remembered_drive() -> list[str]:
+    try:
+        return [x.strip() for x in drive_file().read_text(encoding="utf-8").splitlines() if x.strip()]
+    except OSError:
+        return []
+
+
+def forget_drive() -> list[str]:
+    apps = remembered_drive()
+    try:
+        drive_file().unlink()
+    except FileNotFoundError:
+        pass
+    return apps
+
+
 # --------------------------------------------------------------- the task
 class Task:
     """One running `freefall ask`, its output going to `lines`."""
@@ -131,6 +158,69 @@ class Task:
                        capture_output=True, creationflags=NO_WINDOW)
 
 
+class WarmTask:
+    """A Claude Code task in the tray's warm session (ask.WarmClaude): no
+    start-up per task, the app stays attached, follow-ups keep context."""
+
+    def __init__(self, warm, task: str, lines: "queue.Queue[tuple[str, str]]", app: str | None = None):
+        self.warm, self.lines = warm, lines
+        self.task = f"In {app}: {task}" if app else task
+        self._done = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            code = self.warm.run(self.task, lambda line: self.lines.put(("line", line)))
+        except Exception as exc:  # the tray must survive a broken session
+            self.lines.put(("line", f"error: {exc}"))
+            code = 1
+        self._done.set()
+        self.lines.put(("exit", str(code)))
+
+    def running(self) -> bool:
+        return not self._done.is_set()
+
+    def stop(self) -> None:
+        if self.running():
+            self.warm.stop()  # ends the session; the next task starts a new one
+
+
+class ReplayTask:
+    """A recorded task run again without a model (freefall.replay). Same
+    interface as Task; it reports exit "0" when every step ran, "3" when an
+    element was missing (the tray then hands the task to the agent)."""
+
+    def __init__(self, routine: dict, lines: "queue.Queue[tuple[str, str]]"):
+        self.routine, self.lines = routine, lines
+        self._done = threading.Event()
+        self._stop = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        import asyncio
+
+        from ..mcp import Bridge
+        from ..replay import replay
+
+        say = lambda line: self.lines.put(("line", line))  # noqa: E731
+        code = "1"
+        try:
+            ok = asyncio.run(replay(self.routine, Bridge(), say))
+            code = "0" if ok else "3"
+            if ok:
+                say(f"claude: Replayed in {self.routine['app']}, without a model.")
+        except Exception as exc:  # the tray must survive a broken replay
+            say(f"error: the replay failed: {exc}")
+        self._done.set()
+        self.lines.put(("exit", code))
+
+    def running(self) -> bool:
+        return not self._done.is_set()
+
+    def stop(self) -> None:
+        pass  # each step is short; Esc twice stops Freefall itself at once
+
+
 # --------------------------------------------------------------- the app
 class App:
     def __init__(self, hotkey: str | None = None, engine: str | None = None):
@@ -144,21 +234,44 @@ class App:
         self.settings.setdefault("engine", "claude")
         self.settings.setdefault("hotkey", DEFAULT_HOTKEY)
         self.settings.setdefault("voice_hotkey", DEFAULT_VOICE_HOTKEY)
+        self.settings.setdefault("listen_for_stop", True)
         save_settings(self.data_dir, self.settings)
 
-        self.events: queue.Queue[str] = queue.Queue()
+        self.events: queue.Queue = queue.Queue()
         self.lines: queue.Queue[tuple[str, str]] = queue.Queue()
-        self.task: Task | None = None
+        self.task: Task | WarmTask | None = None
+        self.warm = None  # the warm Claude Code session, started by the first task
         self.recorder = voice.Recorder()
         self.recorder.device = self.settings.get("microphone") or None
+        self.live = voice.LiveVoice(self.recorder, self.config, lambda kind, value: self.events.put(("voice", kind, value)))
+        self.stop_recorder = voice.Recorder()
+        self.stop_recorder.device = self.recorder.device
+        self.stop_listener = voice.StopListener(self.stop_recorder, self.config, lambda: self.events.put("voice-stop"))
         self.app_in_front: str | None = None
         self.title_in_front = ""
+        self.scoped = False
+        self._send_after_voice = False
+        self._auto_send = None  # the pending send after speaking (cancelled by a key)
+        self._last_say = ""
+        self._by_voice = False
+        self._task_text = ""
+        self._task_started = 0.0
+        self._recording: dict | None = None  # the last finished task's steps, for "again"
+        self._fallback_text = ""  # what the agent does when a replay cannot
+        self._update = None  # git_update.Status of the last check
 
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("Freefall")
-        self._build_box()
-        self._build_progress()
+        self.bar = Bar(
+            self.root,
+            on_submit=self.submit,
+            on_mic=self.toggle_voice,
+            on_stop=self.stop_task,
+            on_hide=self.hide_box,
+            on_scope_clear=self.toggle_scope,
+        )
+        self.bar.entry.bind("<Key>", lambda e: self._cancel_auto_send(), add="+")
         self.icon_path = make_icon(self.data_dir)
         self.tray = Tray(
             tip="Freefall: " + self.settings["hotkey"].title() + " to ask",
@@ -168,197 +281,241 @@ class App:
             on_event=self.events.put,
         )
 
-    # -- windows -----------------------------------------------------------
+    # -- the bar -------------------------------------------------------------
 
-    def _build_box(self) -> None:
-        box = self.box = tk.Toplevel(self.root)
-        box.withdraw()
-        box.title("Freefall")
-        box.attributes("-topmost", True)
-        box.resizable(False, False)
-        box.protocol("WM_DELETE_WINDOW", self.hide_box)
-        frame = ttk.Frame(box, padding=12)
-        frame.pack(fill="both", expand=True)
-        self.engine_label = ttk.Label(frame, foreground="#555")
-        self.engine_label.grid(row=0, column=0, columnspan=3, sticky="w")
-        self.entry = ttk.Entry(frame, width=58, font=("Segoe UI", 13))
-        self.entry.grid(row=1, column=0, sticky="we", pady=(6, 0))
-        self.mic = ttk.Button(frame, text="🎤", width=3, command=self.toggle_voice)
-        self.mic.grid(row=1, column=1, padx=(6, 0), pady=(6, 0))
-        ttk.Button(frame, text="Go", width=5, command=self.submit).grid(row=1, column=2, padx=(6, 0), pady=(6, 0))
-        self.scope = tk.BooleanVar(value=True)
-        self.scope_check = ttk.Checkbutton(frame, variable=self.scope)
-        self.scope_check.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        self.hint = ttk.Label(frame, foreground="#555", wraplength=560, justify="left")
-        self.hint.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        self.entry.bind("<Return>", lambda e: self.submit())
-        box.bind("<Escape>", lambda e: self.hide_box())
-
-    def _build_progress(self) -> None:
-        win = self.progress = tk.Toplevel(self.root)
-        win.withdraw()
-        win.title("Freefall")
-        win.attributes("-topmost", True)
-        win.protocol("WM_DELETE_WINDOW", win.withdraw)
-        self.status = ttk.Label(win, padding=(10, 8, 10, 0), font=("Segoe UI", 10, "bold"), wraplength=440)
-        self.status.pack(fill="x")
-        self.log = tk.Text(win, width=64, height=14, wrap="word", font=("Consolas", 9), relief="flat",
-                           background="#f6f6f6", state="disabled")
-        self.log.pack(fill="both", expand=True, padx=10, pady=6)
-        bar = ttk.Frame(win, padding=(10, 0, 10, 10))
-        bar.pack(fill="x")
-        self.stop_button = ttk.Button(bar, text="Stop", command=self.stop_task)
-        self.stop_button.pack(side="right")
-        ttk.Button(bar, text="Hide", command=win.withdraw).pack(side="right", padx=6)
-
-    def _place(self, win: tk.Toplevel, where: str) -> None:
-        win.update_idletasks()
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
-        if where == "top":
-            x, y = (sw - ww) // 2, sh // 4
-        else:  # bottom right, above the taskbar
-            x, y = sw - ww - 24, sh - wh - 72
-        win.geometry(f"+{x}+{y}")
-
-    # -- the task box --------------------------------------------------------
+    def busy(self) -> bool:
+        return self.task is not None and self.task.running()
 
     def open_box(self, listen: bool = False, app: str | None = None, title: str = "") -> None:
-        if app and not is_own_app(app):  # the box itself in front: keep the app from before
+        if app and not is_own_app(app):  # the bar itself in front: keep the app from before
+            if app != self.app_in_front:
+                # ChatGPT engine: on, so only that app is shared with the planner.
+                # Claude Code finds the right app itself: offered, not on.
+                self.scoped = self.settings["engine"] == "chatgpt"
             self.app_in_front, self.title_in_front = app, title
         elif app == "":
             self.app_in_front, self.title_in_front = None, ""
         engine = self.settings["engine"]
-        if self.app_in_front:
-            what = "Share and act only" if engine == "chatgpt" else "Work only"
-            window = _short(self.title_in_front, 60)
-            self.scope_check.config(text=f"{what} in {self.app_in_front}" + (f" ({window})" if window else ""))
-            # ChatGPT engine: on, so only that app is shared with the planner.
-            # Claude Code finds the right app itself.
-            self.scope.set(engine == "chatgpt")
-            self.scope_check.grid()
-        else:
-            self.scope_check.grid_remove()
-        busy = self.task is not None and self.task.running()
-        self.engine_label.config(text=f"Ask {ENGINES[engine]} to do something on this PC"
-                                 + ("  (a task is running)" if busy else ""))
-        self.hint.config(text="Enter: go    Esc: close    🎤 or Ctrl+Alt+V: speak")
-        self._place(self.box, "top")
-        self.box.deiconify()
-        self.box.lift()
-        self.box.focus_force()
-        self.entry.focus_set()
-        if listen and not self.recorder.recording:
+        self.bar.set_placeholder(f"Ask {ENGINES[engine]} to do something…")
+        self._show_scope()
+        if not self.busy() and self.bar.mode not in ("listening", "thinking"):
+            self.bar.state("idle")
+        self.bar.show(focus=True)
+        if listen and not self.live.listening and not self.busy():
             self.toggle_voice()
 
+    def _show_scope(self) -> None:
+        if not self.app_in_front:
+            self.bar.set_scope(None)
+        else:
+            self.bar.set_scope(self.app_in_front, active=self.scoped)
+
+    def toggle_scope(self) -> None:
+        self.scoped = not self.scoped
+        self._show_scope()
+
     def hide_box(self) -> None:
-        if self.recorder.recording:
-            self.recorder.stop()
-            self.mic.config(text="🎤")
-        self.box.withdraw()
+        self._cancel_auto_send()
+        if self.live.listening:
+            self.live.cancel()
+            self.bar.state("idle")
+        self.bar.hide()
+
+    # -- voice ---------------------------------------------------------------
 
     def toggle_voice(self) -> None:
-        if not self.recorder.recording:
-            try:
-                self.recorder.start()
-            except Exception as exc:
-                self.hint.config(text=f"The microphone did not start: {exc}")
-                return
-            self.mic.config(text="■")
-            self._show_level()
+        if self.busy():
             return
-        pcm = self.recorder.stop()
-        peak = self.recorder.peak
-        self.mic.config(text="…")
-        self.hint.config(text="Turning speech into text…")
+        if self.live.listening:
+            self.live.stop()  # the final text arrives as an event
+            self.bar.state("thinking", "Turning speech into text…")
+            return
+        self._cancel_auto_send()
+        try:
+            self.live.start()
+        except Exception as exc:
+            self.bar.notice(f"The microphone did not start: {exc}")
+            return
+        self.bar.set_text("")
+        self.bar.state("listening")
+        self.bar.notice("")
+        self._show_level()
 
-        def work():
-            try:
-                text = voice.transcribe(pcm, self.recorder.rate, self.config)
-                if not text and peak < QUIET:
-                    text = ""
-                    self.events.put(f"voice-quiet:{peak:.3f}")
-                    return
-                self.events.put("voice-text:" + text)
-            except RuntimeError as exc:
-                self.events.put("voice-error:" + str(exc))
+    def _show_level(self) -> None:
+        if self.live.listening:
+            self.bar.level(min(1.0, self.recorder.level * 4))
+            self.root.after(50, self._show_level)
+        else:
+            self.bar.level(0.0)
 
-        threading.Thread(target=work, daemon=True).start()
+    def _voice_event(self, kind: str, value) -> None:
+        if kind == "partial":
+            if self.bar.mode == "listening":
+                self.bar.caption(value)
+            return
+        self.bar.state("idle")
+        if kind == "final":
+            self.bar.set_text(value)
+            if value and not self.busy():
+                self.bar.notice("Sending… press any key to edit first.")
+                self._auto_send = self.root.after(AUTO_SEND_MS, lambda: self._send_spoken(value))
+            elif not value:
+                self.bar.notice(f"No words came through from {self._mic_name()}. Try again, or pick the "
+                                "microphone you speak into in the tray menu.")
+        elif kind == "quiet":
+            self.bar.notice(f"I heard nothing: {self._mic_name()} stayed silent. Pick the microphone you speak "
+                            "into in the tray menu (right-click the Freefall icon).")
+        elif kind == "error":
+            self.bar.notice(str(value))
+
+    def _send_spoken(self, text: str) -> None:
+        self._auto_send = None
+        if self.bar.text() == text and not self.busy():
+            self._by_voice = True
+            self.submit(text)
+
+    def _cancel_auto_send(self) -> None:
+        if self._auto_send is not None:
+            self.root.after_cancel(self._auto_send)
+            self._auto_send = None
+            self.bar.notice("")
 
     def _mic_name(self) -> str:
         return self.recorder.device or voice.default_microphone()
 
-    def _show_level(self) -> None:
-        """A live level bar while listening, so a silent mic shows at once."""
-        if not self.recorder.recording:
-            return
-        bars = int(min(1.0, self.recorder.level * 4) * 20)
-        self.hint.config(text=f"Listening on {self._mic_name()}  {'█' * bars}{'·' * (20 - bars)}\n"
-                         "Press Enter or ■ when you are done. Not moving? Pick the mic in the tray menu.")
-        self.root.after(100, self._show_level)
-
-    def submit(self) -> None:
-        if self.recorder.recording:  # Enter while listening: finish speaking first
-            self._submit_after_voice = True
-            self.toggle_voice()
-            return
-        text = self.entry.get().strip()
-        if not text:
-            return
-        if self.task is not None and self.task.running():
-            self.hint.config(text="A task is still running: stop it first (the Freefall window, Stop).")
-            return
-        self.entry.delete(0, "end")
-        self.hide_box()
-        self.start_task(text, self.app_in_front if self.scope.get() else None)
-
     # -- running a task -------------------------------------------------------
 
+    def submit(self, text: str | None = None) -> None:
+        if self.live.listening:  # Enter while listening: finish speaking, then it sends
+            self.toggle_voice()
+            return
+        self._cancel_auto_send()
+        text = (text if text is not None else self.bar.text()).strip()
+        if not text:
+            return
+        if self.busy():
+            self.bar.notice("A task is still running: the ■ button stops it.")
+            return
+        self.bar.set_text("")
+        from .. import replay
+
+        routine = None
+        if replay.is_again(text) and self._recording:
+            routine, self._fallback_text = self._recording, self._task_text
+        elif (saved := replay.find_routine(self.data_dir, text)) is not None:
+            routine, self._fallback_text = saved, text
+        if routine is not None:
+            self.start_replay(routine)
+            return
+        self.start_task(text, self.app_in_front if self.scoped else None)
+
+    def start_replay(self, routine: dict) -> None:
+        self._last_say = ""
+        self.bar.state("working", "Replaying…")
+        self.bar.notice("Replaying the recorded steps, without a model.")
+        self.bar.show(focus=False)
+        self.bar.dock()
+        if self.warm is not None and self.warm.alive():
+            # One app at a time: the warm session lets go of its app first.
+            old, self.warm = self.warm, None
+            old.close()
+        self.task = ReplayTask(routine, self.lines)
+
     def start_task(self, text: str, app: str | None = None) -> None:
+        import time
+
         engine = self.settings["engine"]
-        self._set_log("")
-        self.status.config(text=f"{ENGINES[engine]}{' in ' + app if app else ''}: {text}")
-        self.stop_button.state(["!disabled"])
-        self._place(self.progress, "bottom")
-        self.progress.deiconify()
+        self._last_say = ""
+        self._task_text, self._task_started = text, time.time()
+        self.bar.state("working", "Starting…")
+        self.bar.notice("")
+        self.bar.show(focus=False)
+        self.bar.dock()
+        give_focus_back()  # the app the user was in, not the bar, takes the keys
         try:
-            self.task = Task(text, engine, self.lines, app)
+            if engine == "claude":
+                from ..ask import WarmClaude
+
+                if self.warm is None:
+                    self.warm = WarmClaude(config=self.config, model=self.settings.get("model") or None)
+                self.task = WarmTask(self.warm, text, self.lines, app)
+            else:
+                self.task = Task(text, engine, self.lines, app)
         except OSError as exc:
-            self._append(f"Could not start: {exc}")
+            self.bar.answer(f"Could not start: {exc}", ok=False)
+            return
+        if self._by_voice and self.settings.get("listen_for_stop", True):
+            try:
+                self.stop_listener.start()
+                self.bar.notice('Say "stop" to stop it.')
+            except Exception:
+                pass
+        self._by_voice = False
 
     def stop_task(self) -> None:
-        if self.task is not None and self.task.running():
-            self._append("Stopping…")
+        if self.busy():
+            self.bar.add_step("Stopping")
             self.task.stop()
 
-    def _auto_hide(self, task) -> None:
-        """Hide the progress window after a task finished, unless another
-        task started or the pointer is over it (the user is reading it)."""
-        if task is not self.task:
+    def _task_line(self, line: str) -> None:
+        described = steps.describe(line)
+        if described is None:
             return
-        x, y = self.progress.winfo_pointerxy()
-        if self.progress.winfo_containing(x, y) is not None:
+        kind, text = described
+        if kind == "step":
+            self.bar.add_step(text)
+        elif kind == "say":
+            self._last_say = text
+        elif kind == "error":
+            self.bar.add_step("⚠ " + _short(text, 90))
+            self._last_error = text
+
+    def _task_done(self, code: str) -> None:
+        if self.stop_listener.running:
+            self.stop_listener.stop()
+        if code == "3" and self._fallback_text:  # a replay could not find a step: the agent does it
+            text, self._fallback_text = self._fallback_text, ""
+            self.start_task(text, None)
+            self.bar.notice("The screen changed since it was recorded: Claude Code does it instead.")
+            return
+        ok = code == "0"
+        text = self._last_say or ("Done." if ok else getattr(self, "_last_error", "") or "It did not finish.")
+        self._last_error = ""
+        self.bar.answer(text, ok=ok)
+        if ok and isinstance(self.task, (Task, WarmTask)):
+            from .. import replay
+
+            self._recording = replay.last_recording(self.data_dir, since=self._task_started)
+            if self._recording:
+                task_text = self._task_text
+                self.bar.offer("Save as replay", lambda: self._save_replay(task_text))
+        if not self.bar.visible or not self.bar.hovered():
+            self.tray.notify("Freefall: done" if ok else "Freefall: did not finish", _short(text, 200))
+        task = self.task
+        self.root.after(AUTO_HIDE_MS if ok else AUTO_HIDE_MS * 3, lambda: self._auto_hide(task))
+
+    def _save_replay(self, text: str) -> None:
+        from .. import replay
+
+        if self._recording:
+            replay.save_routine(self.data_dir, text, self._recording)
+            self.bar.notice(f'Saved. Type "{_short(text, 50)}" (or say "again" now) to run it instantly.')
+
+    def _auto_hide(self, task) -> None:
+        """Hide the bar after a task finished, unless another task started,
+        the user is typing in it, or the pointer is over it (reading)."""
+        if task is not self.task or self.bar.mode not in ("done", "failed"):
+            return
+        if self.bar.hovered():
             self.root.after(AUTO_HIDE_MS // 2, lambda: self._auto_hide(task))
             return
-        self.progress.withdraw()
-
-    def _set_log(self, text: str) -> None:
-        self.log.config(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.insert("end", text)
-        self.log.config(state="disabled")
-
-    def _append(self, line: str) -> None:
-        self.log.config(state="normal")
-        self.log.insert("end", line + "\n")
-        self.log.see("end")
-        self.log.config(state="disabled")
+        self.bar.hide()
 
     # -- the tray menu ---------------------------------------------------------
 
     def _menu(self) -> list:
         engine = self.settings["engine"]
-        running = self.task is not None and self.task.running()
+        running = self.busy()
         return [
             ("open", f"Ask…\t{self.settings['hotkey'].title()}", False),
             ("voice", f"Speak…\t{self.settings['voice_hotkey'].title()}", False),
@@ -369,7 +526,16 @@ class App:
             ("engine:claude", "   " + ENGINES["claude"], engine == "claude"),
             ("engine:chatgpt", "   " + ENGINES["chatgpt"], engine == "chatgpt"),
             None,
+            (None, "Claude Code model:", False),
+            *[("model:" + key, "   " + label, (self.settings.get("model") or "") == key) for key, label in MODELS],
+            None,
+            ("update-now", f"Update now ({self._update.behind} new)", False) if self._update_ready()
+            else ("update-check", "Check for updates", False),
             ("startup", "Start with Windows", shortcut.starts_with_windows()),
+            ("listen-stop", 'Listen for "stop" during spoken tasks', bool(self.settings.get("listen_for_stop", True))),
+            ("forget-drive", "Forget Drive permissions" + (f" ({', '.join(remembered_drive())})"
+                                                           if remembered_drive() else ""), False)
+            if remembered_drive() else (None, "Forget Drive permissions (none kept)", False),
             None,
             (None, "Microphone:", False),
             ("mic:", "   Windows default (" + _short(voice.default_microphone(), 40) + ")", not self.recorder.device),
@@ -382,45 +548,55 @@ class App:
     def _poll(self) -> None:
         try:
             while True:
-                self._event(self.events.get_nowait())
+                event = self.events.get_nowait()
+                if isinstance(event, tuple):
+                    self._voice_event(event[1], event[2])
+                else:
+                    self._event(event)
         except queue.Empty:
             pass
         try:
             while True:
                 kind, value = self.lines.get_nowait()
                 if kind == "line":
-                    self._append(value)
+                    self._task_line(value)
                 else:
-                    ok = value == "0"
-                    self.status.config(text=("Done: " if ok else "Stopped: ") + self.status.cget("text").split(": ", 1)[-1])
-                    self.stop_button.state(["disabled"])
-                    last = self.log.get("end-2l", "end-1c").strip()
-                    self.tray.notify("Freefall: done" if ok else "Freefall: did not finish", last or "")
-                    if ok:  # a finished task gets out of the way; a failed one stays to be read
-                        task = self.task
-                        self.root.after(AUTO_HIDE_MS, lambda: self._auto_hide(task))
+                    self._task_done(value)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        self.root.after(80, self._poll)
 
     def _event(self, event: str) -> None:
         name, app, title = event, None, ""
-        if not event.startswith(("voice-", "hotkey-", "mic:")) and "|" in event:
+        if not event.startswith(("voice-", "hotkey-", "mic:", "model:", "update-")) and "|" in event:
             name, app, title = (event.split("|", 2) + ["", ""])[:3]
         if name == "open":
             self.open_box(app=app, title=title)
         elif name == "voice":
             self.open_box(listen=True, app=app, title=title)
         elif event == "show-progress":
-            self._place(self.progress, "bottom")
-            self.progress.deiconify()
+            self.bar.show(focus=False)
         elif event == "stop":
             self.stop_task()
+        elif event == "voice-stop":
+            if self.busy():
+                self.stop_task()
+                self.bar.notice('Stopped: you said "stop".')
         elif event.startswith("engine:"):
             self.settings["engine"] = event.split(":", 1)[1]
             save_settings(self.data_dir, self.settings)
+        elif event.startswith("model:"):
+            self.settings["model"] = event[6:]
+            save_settings(self.data_dir, self.settings)
+            if self.warm is not None:  # the next task starts a session on the new model
+                old, self.warm = self.warm, None
+                threading.Thread(target=old.close, daemon=True).start()
+        elif event == "listen-stop":
+            self.settings["listen_for_stop"] = not self.settings.get("listen_for_stop", True)
+            save_settings(self.data_dir, self.settings)
         elif event.startswith("mic:"):
             self.recorder.device = event[4:] or None
+            self.stop_recorder.device = self.recorder.device
             self.settings["microphone"] = self.recorder.device or ""
             save_settings(self.data_dir, self.settings)
             self.tray.notify("Freefall", f"Listening on {self._mic_name()}.")
@@ -431,34 +607,81 @@ class App:
                 self.tray.notify("Freefall", "Starts with Windows." if on else "No longer starts with Windows.")
             except (OSError, subprocess.SubprocessError) as exc:
                 self.tray.notify("Freefall", f"Could not change it: {exc}")
+        elif event == "forget-drive":
+            apps = forget_drive()
+            self.tray.notify("Freefall", f"Drive mode asks again in {', '.join(apps)}." if apps else "Nothing kept.")
+        elif event == "update-check":
+            self.check_updates(quiet=False)
+        elif event == "update-now":
+            self.apply_update()
+        elif event.startswith("update-result:"):
+            self._update_result(event.split(":", 1)[1])
         elif event == "quit":
             self.quit()
         elif event.startswith("hotkey-taken:"):
             name = event.split(":", 1)[1]
             combo = self.settings["hotkey" if name == "open" else "voice_hotkey"]
             self.tray.notify("Freefall", f"{combo} is used by another app. Start with --hotkey to pick another.")
-        elif event.startswith("voice-text:"):
-            text = event.split(":", 1)[1]
-            self.mic.config(text="🎤")
-            if text:
-                current = self.entry.get().strip()
-                self.entry.delete(0, "end")
-                self.entry.insert(0, (current + " " + text).strip())
-            self.hint.config(text="" if text else f"No words came through from {self._mic_name()}. Try again, "
-                             "or pick the microphone you speak into in the tray menu.")
-            if getattr(self, "_submit_after_voice", False):
-                self._submit_after_voice = False
-                if text:
-                    self.submit()
-        elif event.startswith("voice-quiet:"):
-            self._submit_after_voice = False
-            self.mic.config(text="🎤")
-            self.hint.config(text=f"I heard nothing: {self._mic_name()} stayed silent. "
-                             "Pick the microphone you speak into in the tray menu (right-click the icon).")
-        elif event.startswith("voice-error:"):
-            self._submit_after_voice = False
-            self.mic.config(text="🎤")
-            self.hint.config(text=event.split(":", 1)[1])
+
+    # -- updates ---------------------------------------------------------------
+
+    def _update_ready(self) -> bool:
+        return getattr(self, "_update", None) is not None and self._update.available
+
+    def check_updates(self, quiet: bool = True) -> None:
+        """Fetch the branch this checkout follows (git_update) on a worker
+        thread. Quiet: say something only when there is an update."""
+        from .. import git_update
+
+        def work():
+            self._update = git_update.check()
+            self.settings["update_checked"] = __import__("time").time()
+            save_settings(self.data_dir, self.settings)
+            if self._update.error:
+                if not quiet:
+                    self.events.put("update-result:Could not check for updates: " + self._update.error)
+            elif self._update.available:
+                n = self._update.behind
+                self.events.put(f"update-result:An update is ready ({n} new change{'s' if n != 1 else ''}). "
+                                "Tray menu: Update now.")
+            elif not quiet:
+                self.events.put("update-result:Freefall is up to date.")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def apply_update(self) -> None:
+        if self.busy():
+            self.tray.notify("Freefall", "A task is running: update after it ends.")
+            return
+        from .. import git_update
+
+        self.tray.notify("Freefall", "Updating…")
+
+        def work():
+            try:
+                report = git_update.apply()
+                self.events.put("update-result:restart:" + report)
+            except RuntimeError as exc:
+                self.events.put(f"update-result:The update did not finish: {exc}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_result(self, message: str) -> None:
+        restart = message.startswith("restart:")
+        message = message.removeprefix("restart:")
+        self.tray.notify("Freefall", message + (" Restarting the tray…" if restart else ""))
+        if restart:
+            self._update = None
+            self.root.after(1500, self.restart)
+
+    def restart(self) -> None:
+        """Start a new tray on the updated code once this one has quit."""
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pythonw if pythonw.exists() else sys.executable)
+        command = f"Start-Sleep -Seconds 2; & '{exe}' -I -X utf8 -m freefall.cli tray"
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", command],
+                         creationflags=NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0), close_fds=True)
+        self.quit()
 
     def _microphones(self) -> list[str]:
         try:
@@ -466,9 +689,22 @@ class App:
         except Exception:
             return []
 
+    def _close_idle_session(self) -> None:
+        """Close the warm session after a while without tasks (it holds an app
+        attachment and a Claude Code process)."""
+        busy = self.task is not None and self.task.running()
+        if self.warm is not None and not busy and self.warm.alive():
+            import time
+
+            if time.monotonic() - self.warm.last_used > IDLE_CLOSE_S:
+                threading.Thread(target=self.warm.close, daemon=True).start()
+        self.root.after(30_000, self._close_idle_session)
+
     def quit(self) -> None:
         if self.task is not None:
             self.task.stop()
+        if self.warm is not None:
+            self.warm.close()
         self.tray.stop()
         self.root.destroy()
 
@@ -478,6 +714,11 @@ class App:
         self.tray.notify("Freefall is in the tray", f"{self.settings['hotkey'].title()} to ask, "
                          f"{self.settings['voice_hotkey'].title()} to speak.")
         self.root.after(100, self._poll)
+        self.root.after(30_000, self._close_idle_session)
+        import time
+
+        if time.time() - float(self.settings.get("update_checked") or 0) > UPDATE_EVERY_S:
+            self.root.after(20_000, self.check_updates)  # once a day, quietly, after start-up
         try:
             self.root.mainloop()
         except KeyboardInterrupt:

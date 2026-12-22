@@ -147,3 +147,15 @@ def test_a_task_prints_any_language_through_the_pipe():
     text = "Novice: \u010crni vrh, \u017ei\u010dni \u0161port"
     out = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", f"print({text!r})"], capture_output=True)
     assert out.returncode == 0 and out.stdout.decode("utf-8").strip() == text
+
+
+def test_drive_permissions_can_be_listed_and_forgotten(tmp_path, monkeypatch):
+    from freefall.tray import app
+
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert app.remembered_drive() == []
+    (tmp_path / ".freefall").mkdir()
+    (tmp_path / ".freefall" / "drive-allowed.txt").write_text("brave\ncalculatorapp\n")
+    assert app.remembered_drive() == ["brave", "calculatorapp"]
+    assert app.forget_drive() == ["brave", "calculatorapp"]
+    assert app.remembered_drive() == [] and app.forget_drive() == []
