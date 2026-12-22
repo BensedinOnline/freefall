@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 
 RATE = 16_000
 MAX_SECONDS = 60
@@ -81,9 +82,15 @@ class Recorder:
         self.device: str | None = None  # None: the Windows default input
         self.level = 0.0
         self.peak = 0.0
+        self.on_chunk = None  # called with each chunk on the audio thread (LiveVoice)
         self._chunks: list[bytes] = []
         self._lock = threading.Lock()
         self._stream = None
+
+    def audio(self) -> bytes:
+        """Everything recorded so far (recording or not)."""
+        with self._lock:
+            return b"".join(self._chunks)
 
     @property
     def recording(self) -> bool:
@@ -103,6 +110,11 @@ class Recorder:
             with self._lock:
                 if sum(len(c) for c in self._chunks) < limit:
                     self._chunks.append(chunk)
+            if self.on_chunk is not None:
+                try:
+                    self.on_chunk(chunk)
+                except Exception:
+                    pass  # a listener's problem must not stop the recording
 
         self._stream = sd.RawInputStream(
             samplerate=self.rate,
@@ -171,3 +183,185 @@ def transcribe(pcm: bytes, rate: int, config) -> str:
         return asyncio.run(stt.transcribe(pcm, rate)).strip()
     except Exception as exc:
         raise RuntimeError(f"speech-to-text failed: {exc}. {setup_hint(config.stt)}") from exc
+
+
+# ------------------------------------------------------------- live voice
+HANGOVER_MS = 800  # silence that ends what the user says (people pause to think)
+NO_SPEECH_S = 6.0  # listening this long without any speech ends it
+PARTIAL_EVERY_S = 0.9  # how often captions update while the user speaks
+MIN_NEW_AUDIO_S = 0.5  # and only when this much more audio came in
+
+
+class LiveVoice:
+    """Hands-free listening: start(), speak, and it ends by itself after a
+    pause (or stop() ends it now). While the user speaks, captions of what was
+    said so far come out every second or so, so the final text is usually
+    ready the moment they stop. Results go to `report(kind, value)` from worker
+    threads: ("partial", text), ("final", text), ("quiet", peak),
+    ("error", message). One transcription runs at a time."""
+
+    def __init__(self, recorder: Recorder, config, report, transcribe_fn=None):
+        self.recorder, self.config, self.report = recorder, config, report
+        self.transcribe = transcribe_fn or transcribe
+        self._busy = threading.Lock()  # one transcription at a time
+        self._state = threading.Lock()
+        self._vad = None
+        self._ended = threading.Event()
+        self._spoke = False
+        self._voiced_until = 0  # bytes of audio up to the last voiced chunk
+        self._partial: tuple[int, str] | None = None  # (bytes covered, text)
+        self._started = 0.0
+
+    @property
+    def listening(self) -> bool:
+        return self.recorder.recording and not self._ended.is_set()
+
+    def start(self) -> None:
+        from ..audio.vad import EnergyVAD
+
+        self._vad = EnergyVAD(rate=self.recorder.rate, hangover_ms=HANGOVER_MS, max_utterance_s=MAX_SECONDS)
+        self._ended.clear()
+        self._spoke = False
+        self._voiced_until = 0
+        self._partial = None
+        self._received = 0
+        self._started = time.monotonic()
+        self.recorder.on_chunk = self._chunk
+        self.recorder.start()
+        threading.Thread(target=self._captions, daemon=True).start()
+
+    def stop(self) -> None:
+        """End listening now and produce the final text."""
+        if self._ended.is_set():
+            return
+        self._ended.set()
+        threading.Thread(target=self._finish, daemon=True).start()
+
+    def cancel(self) -> None:
+        """End listening and drop what was said."""
+        self._ended.set()
+        self.recorder.on_chunk = None
+        self.recorder.stop()
+
+    # -- audio thread
+    def _chunk(self, chunk: bytes) -> None:
+        with self._state:
+            self._received += len(chunk)
+            if self._vad is None:
+                return
+            from ..audio.vad import rms_dbfs
+
+            vad = self._vad
+            voiced = rms_dbfs(chunk) > max(vad.min_db, vad.noise_db + vad.margin_db)  # as EnergyVAD reads it
+            events = vad.feed(chunk, emit_speech=False)
+            if voiced:
+                self._voiced_until = self._received
+            for e in events:
+                if e.kind == "start":
+                    self._spoke = True
+                elif e.kind == "end" and not self._ended.is_set():
+                    self.stop()
+            if not self._spoke and time.monotonic() - self._started > NO_SPEECH_S and not self._ended.is_set():
+                self.stop()
+
+    # -- workers
+    def _captions(self) -> None:
+        covered = 0
+        while not self._ended.wait(PARTIAL_EVERY_S):
+            if not self._spoke:
+                continue
+            pcm = self.recorder.audio()
+            if len(pcm) - covered < MIN_NEW_AUDIO_S * self.recorder.rate * 2:
+                continue
+            if not self._busy.acquire(blocking=False):
+                continue  # the last caption is still being worked out
+            try:
+                text = self.transcribe(pcm, self.recorder.rate, self.config)
+            except RuntimeError:
+                text = ""
+            finally:
+                self._busy.release()
+            covered = len(pcm)
+            if text and not self._ended.is_set():
+                self._partial = (covered, text)
+                self.report("partial", text)
+            elif text:
+                self._partial = (covered, text)
+
+    def _finish(self) -> None:
+        self.recorder.on_chunk = None
+        pcm = self.recorder.stop()
+        peak = self.recorder.peak
+        with self._busy:  # waits for a caption in progress: it may already be the answer
+            partial = self._partial
+            if partial and partial[0] >= self._voiced_until:
+                text = partial[1]  # nothing was said after the last caption
+            else:
+                try:
+                    text = self.transcribe(pcm, self.recorder.rate, self.config)
+                except RuntimeError as exc:
+                    self.report("error", str(exc))
+                    return
+        if not text and peak < QUIET_PEAK:
+            self.report("quiet", peak)
+            return
+        self.report("final", text)
+
+
+QUIET_PEAK = 0.02  # a recording whose loudest moment stays under this heard no voice
+
+
+class StopListener:
+    """While a task runs, listen for "stop" (any language upstream knows:
+    stop, cancel, halt, arrête, stopp, ...). Only short utterances are
+    transcribed; anything else is ignored and dropped. `on_stop()` runs on a
+    worker thread. The tray starts it only for tasks started by voice."""
+
+    MAX_UTTERANCE_S = 2.5
+
+    def __init__(self, recorder: Recorder, config, on_stop, transcribe_fn=None):
+        self.recorder, self.config, self.on_stop = recorder, config, on_stop
+        self.transcribe = transcribe_fn or transcribe
+        self._vad = None
+        self._running = False
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        from ..audio.vad import EnergyVAD
+
+        self._vad = EnergyVAD(rate=self.recorder.rate, hangover_ms=400, max_utterance_s=self.MAX_UTTERANCE_S + 1)
+        self._running = True
+        self.recorder.on_chunk = self._chunk
+        self.recorder.start()
+
+    def stop(self) -> None:
+        self._running = False
+        self.recorder.on_chunk = None
+        self.recorder.stop()
+
+    def _chunk(self, chunk: bytes) -> None:
+        for e in self._vad.feed(chunk, emit_speech=False):
+            if e.kind != "end":
+                continue
+            if len(e.pcm) > self.MAX_UTTERANCE_S * self.recorder.rate * 2:
+                self._long = True  # talk, not a command: its tail after the cut is talk too
+            elif getattr(self, "_long", False):
+                self._long = False
+            else:
+                threading.Thread(target=self._check, args=(e.pcm,), daemon=True).start()
+        with self.recorder._lock:  # keep only the last few seconds: this runs for a whole task
+            if len(self.recorder._chunks) > 50:
+                del self.recorder._chunks[:-30]
+
+    def _check(self, pcm: bytes) -> None:
+        from ..audio.utterance import is_stop
+
+        try:
+            text = self.transcribe(pcm, self.recorder.rate, self.config)
+        except RuntimeError:
+            return
+        if self._running and is_stop(text):
+            self.on_stop()
