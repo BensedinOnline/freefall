@@ -100,6 +100,13 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _no_real_recording(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """The MCP server records acts for "again" (freefall.replay): tests write
+    that record to a temporary file, never the real data folder."""
+    monkeypatch.setenv("FREEFALL_RECORDING", str(tmp_path_factory.mktemp("recording") / "last-recording.json"))
+
+
+@pytest.fixture(autouse=True)
 def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
     """A live brain takes the acting lock (safety/acting.py): each test gets
     its own, never the one in the real home folder."""
