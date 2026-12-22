@@ -44,6 +44,101 @@ pub fn allow_drive(scope: &str) -> bool {
     )
 }
 
+/// The apps the user let Drive mode use without asking again, one name per
+/// line in `~/.freefall/drive-allowed.txt` (beside the screen consent).
+/// Only an app a session is bound to (`--private`) can be remembered, never
+/// "any app on your screen". The tray's menu forgets them all.
+pub const DRIVE_FILE: &str = "drive-allowed.txt";
+
+pub struct DriveMemory {
+    path: Option<std::path::PathBuf>,
+}
+
+impl DriveMemory {
+    pub fn new(path: Option<std::path::PathBuf>) -> Self {
+        DriveMemory { path }
+    }
+
+    /// `~/.freefall/drive-allowed.txt`, or nothing kept without a home folder.
+    pub fn default_place() -> Self {
+        DriveMemory::new(freefall_client_core::consent::default_path().map(|p| p.with_file_name(DRIVE_FILE)))
+    }
+
+    fn key(app: &str) -> Option<String> {
+        let k = app.trim().to_lowercase();
+        let ok = !k.is_empty()
+            && k.len() <= 64
+            && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '));
+        ok.then_some(k)
+    }
+
+    pub fn allows(&self, app: &str) -> bool {
+        let (Some(path), Some(key)) = (&self.path, Self::key(app)) else { return false };
+        std::fs::read_to_string(path).is_ok_and(|text| text.lines().any(|l| l.trim() == key))
+    }
+
+    pub fn remember(&self, app: &str) -> Result<(), String> {
+        let (Some(path), Some(key)) = (&self.path, Self::key(app)) else {
+            return Err("nothing to remember".into());
+        };
+        if self.allows(app) {
+            return Ok(());
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut text = std::fs::read_to_string(path).unwrap_or_default();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&key);
+        text.push('\n');
+        std::fs::write(path, text).map_err(|e| e.to_string())
+    }
+}
+
+/// The Drive consent with memory: an app the user chose to remember goes
+/// ahead without a dialog; otherwise `ask` (Allow Drive mode?) and, after a
+/// yes for a bound app, `ask_remember` (Remember this for <app>?).
+pub fn allow_drive_for(
+    private: Option<&str>,
+    memory: &DriveMemory,
+    ask: &dyn Fn(&str) -> bool,
+    ask_remember: &dyn Fn(&str) -> bool,
+) -> bool {
+    if let Some(app) = private {
+        if memory.allows(app) {
+            eprintln!("drive: allowed for {app} on an earlier run (forget it in the Freefall tray menu)");
+            return true;
+        }
+    }
+    if !ask(&drive_scope(private)) {
+        return false;
+    }
+    if let Some(app) = private {
+        if ask_remember(app) {
+            if let Err(e) = memory.remember(app) {
+                eprintln!("drive: could not remember it: {e}");
+            }
+        }
+    }
+    true
+}
+
+/// After a yes: keep it for this app?
+pub fn remember_drive(app: &str) -> bool {
+    yes_no(
+        "Freefall: remember this?",
+        &format!(
+            "Allow Drive mode in {app} from now on, without asking each time?\n\n\
+             Sends, deletes, payments and other risky steps still ask you every time, \
+             and Esc twice still stops Freefall. You can forget this in the Freefall tray menu \
+             (Forget Drive permissions)."
+        ),
+        None,
+    )
+}
+
 /// One confirmation from the brain (a send, a delete, a payment, typing where
 /// the focus is unknown). No answer within the countdown is a no.
 pub fn confirm(r: &ConfirmRequest) -> bool {
@@ -132,6 +227,36 @@ mod tests {
     fn drive_names_its_scope() {
         assert!(drive_scope(Some("Notepad")).starts_with("Notepad"));
         assert!(drive_scope(None).contains("any app"));
+    }
+
+    #[test]
+    fn a_remembered_app_skips_the_dialog_and_only_bound_apps_are_kept() {
+        let dir = std::env::temp_dir().join(format!("ff-drive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let memory = DriveMemory::new(Some(dir.join(DRIVE_FILE)));
+        let asked = std::cell::Cell::new(0);
+        let yes = |_: &str| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let no = |_: &str| false;
+        // First time: asked, and the user says remember.
+        assert!(allow_drive_for(Some("brave"), &memory, &yes, &yes));
+        assert_eq!(asked.get(), 2);
+        // Next time: no dialog at all, whatever the case of the name.
+        assert!(allow_drive_for(Some("Brave"), &memory, &no, &no));
+        assert_eq!(asked.get(), 2);
+        // Another app still asks, and a no is a no.
+        assert!(!allow_drive_for(Some("notepad"), &memory, &no, &yes));
+        // Yes without remembering: asked again next time.
+        assert!(allow_drive_for(Some("excel"), &memory, &yes, &no));
+        assert!(!memory.allows("excel"));
+        // The whole screen is never remembered.
+        assert!(allow_drive_for(None, &memory, &yes, &yes));
+        assert!(!allow_drive_for(None, &memory, &no, &yes));
+        // Names that are not app names are never written.
+        assert!(memory.remember("bad\nname").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(windows))]

@@ -144,7 +144,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
     } else {
         Gate::terminal(a.yes)
     };
-    let scope = popup::drive_scope(a.private.as_deref());
+    let private = a.private.clone();
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
@@ -155,7 +155,16 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         owner_token,
         drive_consent: a
             .popups
-            .then(|| Box::new(move || popup::allow_drive(&scope)) as Box<dyn FnMut() -> bool>),
+            .then(|| {
+                Box::new(move || {
+                    popup::allow_drive_for(
+                        private.as_deref(),
+                        &popup::DriveMemory::default_place(),
+                        &popup::allow_drive,
+                        &popup::remember_drive,
+                    )
+                }) as Box<dyn FnMut() -> bool>
+            }),
         confirm: a
             .popups
             .then(|| Box::new(popup::confirm) as freefall_client_core::session::ConfirmAsker),
