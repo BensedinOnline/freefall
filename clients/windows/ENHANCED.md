@@ -23,9 +23,9 @@ The tools:
 | --- | --- |
 | `freefall_apps` | Apps with an open window, as `{app, title}` |
 | `freefall_open_app(name)` | Start an app by program name, as Win+R does |
-| `freefall_attach(app, mode)` | Start a private brain and a client bound to one app; stays connected |
+| `freefall_attach(app, mode)` | Start a private brain and a client bound to one app; stays connected. Takes everyday names (Calculator, Word), returns the screen at once, brings the app to the front in drive |
 | `freefall_observe` | Screenshot plus the app's `#N role "name" @x,y` elements |
-| `freefall_act(lines)` | Run command lines through the safety gate |
+| `freefall_act(lines, screenshot)` | Run command lines through the safety gate and return the screen after them (no separate observe); a line that types or presses Enter right after a click waits for a fresh focus report instead of asking |
 | `freefall_status` / `freefall_detach` | Show or end the attachment |
 
 Attaching restores the app's window if it is minimized (without taking the
@@ -62,30 +62,48 @@ Freefall never reads Claude Code's credentials and sends no model request
 through your Claude plan itself. Claude Code runs as itself, the way it does
 when you ask it in a chat.
 
-## The tray: a hotkey and a box
+## The Freefall bar: type, say, watch, repeat
 
 ```powershell
 freefall tray
 ```
 
-A Freefall icon sits in the tray. **Ctrl+Alt+Space** (or a click on the icon)
-opens a box: type a task and press Enter. **Ctrl+Alt+V** opens it and starts
-listening; press Enter when you are done speaking. A small window shows the
-progress, with Stop.
+Or double-click **Install Freefall.cmd** once: it sets everything up (Python
+packages, the Windows client, the Start menu entry, start with Windows and the
+Freefall tools for Claude Code).
 
-- The box notes the app you were in when you pressed the hotkey; "Only ... in
-  <app>" (on by default) keeps the task to that app. With the ChatGPT engine,
-  only that app's windows are shared with the planner.
-- A finished task's window hides itself after 10 seconds (not while the
-  pointer is over it); a failed one stays. Starting the tray again opens the
-  running tray's box instead of a second tray.
-- Right-click the icon to pick who does the task (Claude Code or your ChatGPT
-  plan), to stop a task or to quit. The choice is kept in `~\.freefall\tray.json`;
-  `--hotkey` picks another hotkey.
+A Freefall icon sits in the tray. **Ctrl+Alt+Space** (or a click on the icon)
+opens the bar: a floating glass bar (Windows 11 acrylic). Type a task, Enter.
+
+- **Speak:** **Ctrl+Alt+V**, or the mic button. Talk; captions appear as you
+  speak, listening ends by itself after a pause, and the words are sent 1.5 s
+  later: press any key first to edit them. Saying **"stop"** during a task you
+  started by voice stops it (tray menu: Listen for "stop").
+- **Watch:** the bar shows each step in words ("Connecting to Calculator",
+  "Pressing Enter") and moves to the bottom of the screen while it works; ⌄
+  lists the steps; ■ stops. The answer opens below with **Copy**. A ring marks
+  the element Freefall is about to press or type into. The bar and the ring
+  are left out of screen capture, so Freefall never sees them.
+- **Follow-ups:** Claude Code stays open between tasks (it closes after 15
+  minutes without one), so the next task starts at once, stays attached to the
+  app and can say "now reply to it". The tray menu picks the model (Sonnet or
+  Haiku are faster).
+- **Repeat instantly:** after a task, **Save as replay** keeps its steps by
+  element name. Typing the same words later, or "again" right after, replays
+  them without a model in a few seconds, through the same safety checks. When
+  the screen changed and a step cannot be found, Claude Code does the task.
+- **Scope:** the chip shows the app you were in; "in Brave ✕" keeps the task
+  to that app ("+ Brave" offers it). With the ChatGPT engine only that app's
+  windows are shared with the planner.
+- **Updates:** the tray checks the branch this checkout follows once a day;
+  **Update now** in its menu pulls the changes (never over your own edits),
+  rebuilds the Windows client when it changed, and restarts the tray.
+- Right-click the icon for the engine (Claude Code or your ChatGPT plan), the
+  model, the microphone, start with Windows, Stop, or Quit. Settings live in
+  `~\.freefall\tray.json`; `--hotkey` picks another hotkey.
 - Voice uses the speech-to-text Freefall is set up with (`stt` in
   `~\.config\freefall\config.toml` or `FREEFALL_STT`). To keep your voice on
-  this PC: `uv pip install -e .[local-stt]`, then
-  `freefall speech-model install parakeet:v3` and `stt = "parakeet:v3"`.
+  this PC: `freefall speech-model install parakeet:v3` and `stt = "parakeet:v3"`.
 
 `freefall ask --engine chatgpt --app Notepad "..."` does the same as the
 ChatGPT engine from a terminal.
